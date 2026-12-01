@@ -1,0 +1,323 @@
+//! Caching model and raw queries, keys, tags, flushing and invalidation on write.
+
+mod common;
+
+use common::*;
+use laravel::db::{self, col};
+use laravel::model::{create, update};
+use laravel::testing::prelude::*;
+use laravel_query_cache::{CacheQuery, QueryCacheable, flush_tags};
+
+fn titles(posts: &[Post]) -> Vec<&str> {
+    posts.iter().map(|post| post.title.as_str()).collect()
+}
+
+#[laravel::test(app = sqlite)]
+async fn model_queries_with_a_default_ttl_are_cached_until_flushed() -> laravel::Result<()> {
+    let query = || Post::query().order_by(Post::id).cached();
+
+    assert_eq!(titles(&query().get().await?), ["Rust", "PHP", "Go"]);
+    rename_silently("posts", 1, "title", "Rust 2024").await?;
+
+    // Served from the cache: the silent write isn't visible...
+    assert_eq!(titles(&query().get().await?), ["Rust", "PHP", "Go"]);
+    // ...except to a query that opts out.
+    let fresh = query().dont_cache().get().await?;
+    assert_eq!(titles(&fresh), ["Rust 2024", "PHP", "Go"]);
+
+    Post::flush_query_cache().await?;
+    assert_eq!(titles(&query().get().await?), ["Rust 2024", "PHP", "Go"]);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_model_without_a_ttl_is_cached_only_when_the_query_asks() -> laravel::Result<()> {
+    let first = || User::query().order_by(User::id);
+    assert!(first().cached().should_avoid_cache());
+
+    assert_eq!(first().cached().first().await?.unwrap().name, "Ann");
+    rename_silently("users", 1, "name", "Anne").await?;
+    // No TTL: straight to the database.
+    assert_eq!(first().cached().first().await?.unwrap().name, "Anne");
+
+    // `User::cacheFor(60)` in PHP.
+    let cached = || User::cache_query_for(60).query(|q| q.order_by(User::id));
+    assert_eq!(cached().first().await?.unwrap().name, "Anne");
+    rename_silently("users", 1, "name", "Annie").await?;
+    assert_eq!(cached().first().await?.unwrap().name, "Anne");
+    // `dont_cache_if(false)` keeps caching; `true` bypasses it.
+    assert_eq!(
+        cached().dont_cache_if(false).first().await?.unwrap().name,
+        "Anne"
+    );
+    assert_eq!(
+        cached().dont_cache_if(true).first().await?.unwrap().name,
+        "Annie"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn keys_come_from_the_sql_and_its_bindings() -> laravel::Result<()> {
+    let views_over = |n: i64| Post::query().filter(Post::views.gt(n)).cached();
+
+    let plain = views_over(15).plain_cache_key("get")?;
+    assert!(plain.contains("|get|"), "{plain}");
+    assert!(plain.contains("select"), "{plain}");
+    assert!(
+        plain.contains("Integer(15)") || plain.contains("15"),
+        "{plain}"
+    );
+    assert_ne!(plain, views_over(16).plain_cache_key("get")?);
+    assert_ne!(plain, views_over(15).plain_cache_key("count")?);
+
+    // Same SQL and bindings, same key; hashed by default, under the default prefix.
+    let key = views_over(15).cache_key("get").await?;
+    assert_eq!(key, views_over(15).cache_key("get").await?);
+    assert!(key.starts_with("leqc:"), "{key}");
+    assert_eq!(key.len(), "leqc:".len() + 64);
+    assert_ne!(key, views_over(16).cache_key("get").await?);
+
+    // A plain key keeps the SQL readable; a prefix replaces `leqc`.
+    let readable = views_over(15)
+        .cache_prefix("posts")
+        .with_plain_key()
+        .cache_key("get")
+        .await?;
+    assert!(readable.starts_with("posts:"), "{readable}");
+    assert!(readable.ends_with(&plain), "{readable}");
+
+    // Different bindings really are cached apart.
+    assert_eq!(views_over(15).count().await?, 2);
+    assert_eq!(views_over(25).count().await?, 1);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_model_prefix_and_base_tags_are_used_by_its_queries() -> laravel::Result<()> {
+    let codes = || Country::query().order_by(Country::id).cached();
+    let key = codes().cache_key("get").await?;
+    assert!(key.starts_with("{country}:"), "{key}");
+    assert_eq!(codes().all_tags(), ["{country}"]);
+
+    assert_eq!(codes().pluck_codes().await?, ["ES", "FR"]);
+    rename_silently("countries", 1, "code", "PT").await?;
+    assert_eq!(codes().pluck_codes().await?, ["ES", "FR"]);
+
+    // `Country::flushQueryCache()` flushes the overridden base tag.
+    Country::flush_query_cache().await?;
+    assert_eq!(codes().pluck_codes().await?, ["PT", "FR"]);
+    Ok(())
+}
+
+trait PluckCodes {
+    async fn pluck_codes(&self) -> laravel::Result<Vec<String>>;
+}
+
+impl PluckCodes for laravel_query_cache::CachedQuery<Country> {
+    async fn pluck_codes(&self) -> laravel::Result<Vec<String>> {
+        Ok(self.get().await?.into_iter().map(|c| c.code).collect())
+    }
+}
+
+#[laravel::test(app = sqlite)]
+async fn tags_flush_only_the_queries_that_carry_them() -> laravel::Result<()> {
+    let tagged = |tag: &str| {
+        User::query()
+            .filter(User::id.eq(1))
+            .cache_for(600)
+            .cache_tags([tag])
+    };
+    let a = || tagged("a");
+    let b = || tagged("b").append_cache_tags(["c", "b"]);
+    assert_eq!(b().all_tags(), ["b", "c", std::any::type_name::<User>()]);
+
+    assert_eq!(a().first().await?.unwrap().name, "Ann");
+    assert_eq!(b().first().await?.unwrap().name, "Ann");
+    rename_silently("users", 1, "name", "Anne").await?;
+
+    flush_tags(&["a"]).await?;
+    assert_eq!(a().first().await?.unwrap().name, "Anne");
+    assert_eq!(b().first().await?.unwrap().name, "Ann");
+
+    // `Post::flushQueryCache(['c'])`: explicit tags through a model.
+    Post::flush_query_cache_tags(&["c"]).await?;
+    assert_eq!(b().first().await?.unwrap().name, "Anne");
+
+    // Clearing the base tags leaves a query that only its own tags flush.
+    let unbased = || tagged("a").cache_base_tags(Vec::<String>::new());
+    assert_eq!(unbased().all_tags(), ["a"]);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn creating_updating_and_deleting_a_model_flushes_its_queries(
+    app: Application,
+) -> laravel::Result<()> {
+    let count = || Post::query().cached();
+    assert_eq!(count().count().await?, 3);
+
+    let mut post = create!(Post {
+        user_id: 2,
+        title: "Zig",
+        views: 1
+    })
+    .await?;
+    assert_eq!(count().count().await?, 4, "created flushes");
+
+    let by_title = || Post::query().filter(Post::title.eq("Zig")).cached();
+    assert!(by_title().exists().await?);
+    update!(post { title: "Odin" }).await?;
+    assert!(!by_title().exists().await?, "updated flushes");
+
+    let total = count().count().await?;
+    post.delete().await?;
+    assert_eq!(count().count().await?, total - 1, "deleted flushes");
+
+    // Writes through a query fire no model events, so the cache stays as it was.
+    assert_eq!(count().count().await?, 3);
+    Post::query().filter(Post::id.eq(1)).delete().await?;
+    app.assert_database_count("posts", 2).await;
+    assert_eq!(count().count().await?, 3);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_custom_invalidation_flushes_its_own_tags() -> laravel::Result<()> {
+    let spain = || {
+        Country::query()
+            .filter(Country::code.eq("ES"))
+            .cached()
+            .cache_base_tags(Vec::<String>::new())
+            .cache_tags(["country:1"])
+    };
+    assert!(spain().exists().await?);
+    rename_silently("countries", 1, "code", "XX").await?;
+    assert!(spain().exists().await?);
+
+    // Updating France invalidates `{country}` and `country:2`, not `country:1`.
+    let mut france = Country::cached().find(2).await?.unwrap();
+    update!(france { code: "FR2" }).await?;
+    assert!(spain().exists().await?);
+
+    let mut spain_model = Country::query()
+        .filter(Country::id.eq(1))
+        .first()
+        .await?
+        .unwrap();
+    update!(spain_model { code: "ES3" }).await?;
+    assert!(!spain().exists().await?);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn find_and_relations_load_around_the_cache() -> laravel::Result<()> {
+    let ann = || User::cache_query_for(60).with(User::posts);
+
+    let user = ann().find(1).await?.unwrap();
+    assert_eq!(user.name, "Ann");
+    assert_eq!(user.posts.len(), 2);
+
+    // The user comes from the cache, the relation is loaded fresh.
+    rename_silently("users", 1, "name", "Anne").await?;
+    create!(Post {
+        user_id: 1,
+        title: "Elixir",
+        views: 5
+    })
+    .await?;
+    let user = ann().find(1).await?.unwrap();
+    assert_eq!(user.name, "Ann");
+    assert_eq!(user.posts.len(), 3);
+
+    let everyone = ann().query(|q| q.order_by(User::id)).get().await?;
+    assert_eq!(
+        everyone.iter().map(|u| u.posts.len()).collect::<Vec<_>>(),
+        [3, 1]
+    );
+    assert!(ann().find(99).await?.is_none());
+    Ok(())
+}
+
+#[derive(db::FromRow, serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+struct Row {
+    id: i64,
+    title: String,
+}
+
+#[laravel::test(app = sqlite)]
+async fn raw_query_builder_queries_are_cached_too() -> laravel::Result<()> {
+    let posts = || {
+        db::table("posts")
+            .filter(col("views").gt(15))
+            .order_by("id")
+            .cache_for(60)
+            .cache_tags(["posts-report"])
+    };
+    // A raw query has no defaults: not cached until it asks.
+    assert!(db::table("posts").cached().should_avoid_cache());
+    assert!(db::table("posts").cached().all_tags().is_empty());
+
+    let rows: Vec<Row> = posts().get().await?;
+    assert_eq!(rows.len(), 2);
+    let first: Option<Row> = posts().first().await?;
+    let titles: Vec<String> = posts().pluck("title").await?;
+    let top: Option<i64> = posts().value("views").await?;
+    let count = posts().count().await?;
+    assert_eq!(
+        (titles.clone(), top, count),
+        (vec!["PHP".into(), "Go".into()], Some(30), 2)
+    );
+
+    rename_silently("posts", 2, "title", "Hack").await?;
+    assert_eq!(posts().first::<Row>().await?, first);
+    assert_eq!(posts().pluck::<String>("title").await?, titles);
+
+    flush_tags(&["posts-report"]).await?;
+    assert_eq!(posts().pluck::<String>("title").await?, ["Hack", "Go"]);
+    // Forever is cached as well.
+    let forever = || db::table("users").cache_forever();
+    assert_eq!(forever().count().await?, 2);
+    db::table("users")
+        .insert(db::Values::new().set("name", "Cy"))
+        .await?;
+    assert_eq!(forever().count().await?, 2);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_named_store_is_used_and_flushed_on_its_own() -> laravel::Result<()> {
+    let query = || {
+        User::query()
+            .filter(User::id.eq(2))
+            .cache_for(60)
+            .cache_store("memory")
+    };
+    assert_eq!(query().first().await?.unwrap().name, "Bob");
+    rename_silently("users", 2, "name", "Rob").await?;
+    assert_eq!(query().first().await?.unwrap().name, "Bob");
+    laravel_query_cache::flush_tags_in(Some("memory"), &[std::any::type_name::<User>()]).await?;
+    assert_eq!(query().first().await?.unwrap().name, "Rob");
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn inside_a_transaction_the_flush_waits_for_the_commit() -> laravel::Result<()> {
+    let count = || Post::query().cached();
+    assert_eq!(count().count().await?, 3);
+
+    db::transaction(async |_tx| {
+        create!(Post {
+            user_id: 1,
+            title: "Kotlin",
+            views: 3
+        })
+        .await?;
+        // The listener is held until the commit, as `DB::afterCommit` in the reference app.
+        assert_eq!(count().count().await?, 3);
+        Ok(())
+    })
+    .await?;
+    assert_eq!(count().count().await?, 4);
+    Ok(())
+}

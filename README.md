@@ -1,0 +1,166 @@
+# laravel-query-cache
+
+Query-level result caching for [Laravel for Rust](https://docs.rs/laravel-rust) (`laravel-rust` 0.1),
+ported from [`rennokki/laravel-eloquent-query-cache`](https://github.com/renoki-co/laravel-eloquent-query-cache)
+3.6.1, including vendored copies of it.
+
+```toml
+[dependencies]
+laravel = { package = "laravel-rust", version = "0.1" }
+laravel-query-cache = { path = "../laravel-query-cache-rs" }
+```
+
+The crate enables `laravel/database-sqlite` by default, because `laravel-rust` refuses the
+`database` feature without a driver. Applications on PostgreSQL or MySQL use
+`default-features = false, features = ["database-postgres"]` (or `database-mysql`).
+
+## Usage
+
+```rust
+use laravel::model::model;
+use laravel_query_cache::{CacheQuery, QueryCacheable, Ttl};
+
+#[model]
+#[derive(serde::Deserialize)] // the cache stores models as JSON
+pub struct Country {
+    pub id: i64,
+    pub code: String,
+}
+
+// public $cacheFor = 7200; public $cachePrefix = '{country}';
+// getCacheBaseTags() { return [$this->cachePrefix]; }
+impl QueryCacheable for Country {
+    fn query_cache_ttl() -> Option<Ttl> { Some(Ttl::seconds(7200)) }
+    fn query_cache_prefix() -> Option<String> { Some("{country}".into()) }
+    fn query_cache_base_tags() -> Vec<String> { vec!["{country}".into()] }
+}
+
+// protected static $flushCacheOnUpdate = true;
+Application::configure().with_events(|events, _| {
+    laravel_query_cache::flush_on_write::<Country>(events);
+});
+
+// Model queries: the clauses first, then the cache.
+let spain = Country::query().filter(Country::code.eq("ES")).cached().first().await?;
+let all = Country::cached().get().await?;                    // Country::get() with $cacheFor
+let one = Country::cache_query_for(3600).find(1).await?;      // Country::cacheFor(3600)->find(1)
+let fresh = Country::cached().dont_cache().get().await?;      // ->dontCache()
+let more = Country::cached().query(|q| q.order_by(Country::code)).get().await?;
+
+// Raw queries (db::table) are cached only when they ask.
+let n = db::table("countries").cache_for(60).cache_tags(["report"]).count().await?;
+let codes: Vec<String> = db::table("countries").cache_forever().pluck("code").await?;
+
+// Flushing.
+Country::flush_query_cache().await?;                         // Country::flushQueryCache()
+Country::flush_query_cache_tags(&["{product_catalog}"]).await?; // ::flushQueryCache([TAG])
+laravel_query_cache::flush_tags(&["report"]).await?;
+```
+
+### PHP → Rust
+
+| PHP (`QueryCacheable`, `QueryCacheModule`) | Rust |
+| --- | --- |
+| `public $cacheFor = 3600;` / `null` | `fn query_cache_ttl() -> Option<Ttl>` (default `None`) |
+| `public $cacheTags = [...]` | `fn query_cache_tags()` |
+| `public $cachePrefix = '...'` | `fn query_cache_prefix()` (default: `Config::prefix`, `leqc`) |
+| `protected $cacheDriver` | `fn query_cache_store()` |
+| `protected $cacheUsePlainKey` | `fn query_cache_plain_key()` |
+| `getCacheBaseTags()` | `fn query_cache_base_tags()` (default: the type name, as PHP uses `static::class`) |
+| `getCacheTagsToInvalidateOnUpdate()` | `fn query_cache_tags_to_invalidate(&self)` |
+| `static $flushCacheOnUpdate = true` | `flush_on_write::<M>(events)` at boot |
+| `getFlushQueryCacheObserver()` / custom observer | override `fn invalidate_query_cache(&self)` |
+| `Model::cacheFor($t)` | `M::cache_query_for(t)` |
+| `->cacheFor($t)` / `->cacheForever()` | `.cache_for(t)` / `.cache_forever()` on `Builder` or `CachedQuery` |
+| `->dontCache()` / `->doNotCache()` / `->dontCache(false)` | `.dont_cache()` / `.do_not_cache()` / `.dont_cache_if(false)` |
+| `->cachePrefix()` / `->cacheTags()` / `->appendCacheTags()` / `->cacheBaseTags()` | same names in snake_case |
+| `->cacheDriver('redis')` | `.cache_store("redis")` |
+| `->withPlainKey()` | `.with_plain_key()` |
+| `->getCacheKey()` / `generatePlainCacheKey()` | `.cache_key(method).await` / `.plain_cache_key(method)` |
+| `Model::flushQueryCache()` / `([tags])` | `M::flush_query_cache()` / `M::flush_query_cache_tags(&tags)` |
+| `flushQueryCacheWithTag($tag)` | `flush_tags(&[tag])` |
+
+`Ttl::seconds(0)` and `cache_for(0)` mean forever, as in PHP.
+
+### How it works
+
+- **Keys.** The plain key is `connection|method|extra|SQL|bindings` (`Builder::to_sql()`), hashed
+  with SHA-256 unless the query asks for a plain key, then stored as
+  `{scope}{prefix}:{hash}` in a `laravel::cache` store (the application's default store unless
+  `Config::store`, the model or the query names one). The store adds its own `cache.prefix`.
+- **Tags.** `laravel-rust` 0.1 has no tagged cache, so tags are versioned the way Laravel's
+  `TaggedCache` works on stores without native tags (and the way `spatie-laravel-responsecache`
+  does it on this framework): each tag has a version under `{scope}leqc-tags:{tag}`, the versions
+  of a query's tags go into its key, and flushing a tag writes a new version. Old entries are
+  never read again and expire with their TTL. This works on every store (memory, database,
+  Redis, failover).
+- **Flush on write.** `flush_on_write::<M>` registers listeners for `Created<M>`, `Updated<M>` and
+  `Deleted<M>`. Inside a transaction the framework runs them after the commit (the reference app does this
+  by hand with `DB::afterCommit`).
+- **Prefix and tenancy.** `Config::scope` is a hook that returns a segment for the current context
+  (a tenant id, say). It goes in front of entry keys **and** tag keys, so tenants neither read
+  each other's results nor flush each other's tags. The tenancy crate can plug in here:
+
+  ```rust
+  laravel_query_cache::update(|config| {
+      config.scope = Some(std::sync::Arc::new(|| {
+          laravel_tenancy::tenant_id().map(|id| format!("tenant{id}"))
+      }));
+  });
+  ```
+
+### Settings
+
+`laravel_query_cache::configure(Config { .. })` / `update(|c| ..)` set process-wide defaults:
+`enabled` (switches the cache off; flushing still works), `store`, `prefix` (`leqc`),
+`tag_namespace` (`leqc-tags`), `forever` (5 years, because stores need a finite TTL) and `scope`.
+
+## Differences from the PHP package
+
+What's covered: TTL/forever/dont-cache per model and per query; keys built from the SQL and its
+bindings, hashed or plain; prefix per config, model and query; tags, base tags, appended tags;
+flushing by model, by tag and per store; automatic flushing on create/update/delete; a custom
+invalidation hook; raw `db::table` queries; the the reference app patch (Laravel 13 `whenBooted`), which
+doesn't apply because listeners are registered explicitly at boot.
+
+Gaps, mostly because `laravel-rust` 0.1 has no hook to swap the query builder:
+
+- **Opt-in at the call site.** PHP swaps the model's base builder, so with `$cacheFor` *every*
+  query is cached, relations included. Here only queries that go through `.cached()`,
+  `.cache_for()`, `M::cached()` or `M::cache_query_for()` are cached. `Post::query().get()`
+  still reaches the database.
+- **Relations aren't cached.** Eager loads (`->with(['x' => fn ($q) => $q->cacheFor(..)])`) and
+  relation queries run uncached. `CachedQuery::with(rel)` loads relations *after* the cached
+  query instead of storing them. A cached model doesn't keep relations that `Builder::with` loaded
+  before `.cached()`, so use `CachedQuery::with`.
+- **Run methods.** Models: `get`, `first`, `find`, `count`, `exists`. Raw queries: `get`, `first`,
+  `value`, `pluck`, `count`, `exists`. No `paginate`, `chunk`, `cursor`, `sum`/`min`/`max`/`avg`
+  through the cache yet.
+- **Not ported:** `useWritePdo()` disabling the cache (the builder hides that flag),
+  `selectSub()` adding the subquery's tags, the `belongsToMany`/`morphToMany` pivot events (the
+  framework doesn't dispatch them; the reference app doesn't use them either), `cacheForValue()`-style
+  callbacks that receive the builder (static methods cover a typical app's uses), and `DateTime` TTLs
+  (the reference app passes only ints).
+- **No events on query writes.** `Post::query().filter(..).delete()`, `insert`, `upsert` and
+  `db::table(..).update(..)` dispatch no model events (same as Eloquent mass updates), so flush
+  after them yourself.
+- **Flushing doesn't delete entries.** It rotates tag versions; stale entries stay until their TTL.
+  Size `forever` and Redis `maxmemory-policy` accordingly.
+- **Global settings.** `Config` is process-wide, not per `Application`.
+- **Models must derive `Deserialize`**, and fields skipped when serializing don't come
+  back from the cache.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Tests use `#[laravel::test(app = sqlite)]` with an in-memory SQLite database and the framework's
+`memory` cache store (`tests/common/mod.rs`).
+
+## License
+
+Apache-2.0, as the original package.
