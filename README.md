@@ -84,22 +84,44 @@ laravel_query_cache::flush_tags(&["report"]).await?;
 
 ### How it works
 
-- **Keys.** The plain key is `connection|method|extra|SQL|bindings` (`Builder::to_sql()`), hashed
-  with SHA-256 unless the query asks for a plain key, then stored as
-  `{scope}{prefix}:{hash}` in a `laravel::cache` store (the application's default store unless
-  `Config::store`, the model or the query names one). The store adds its own `cache.prefix`.
+- **Keys.** The plain key is `connection|query type|method|extra|SQL|bindings`
+  (`Builder::to_sql()`). The connection is its registered name (the default one included), the
+  query type is the model (`()` for raw queries), and `extra` holds the row type of raw
+  `get`/`first` and the column and type of `value`/`pluck`, so two Rust types never read each
+  other's JSON (`cache_key_for::<T>(method)` prints the key of a raw `get`/`first`). It's hashed
+  with SHA-256, together with the prefix and the tag versions, and stored as
+  `{scope}{prefix}:{hash}` (plain keys: `{scope}{prefix}:{short hash}:{plain key}`) in a
+  `laravel::cache` store: the application's default store unless `Config::store`, the model or
+  the query names one. The store adds its own `cache.prefix`.
+- **Models keep their connection.** `#[model]` leaves the connection out of the JSON, so the
+  cache stores the connection name next to the models and gives it back to each model it
+  returns, as the framework's row reader does.
+- **When the cache is skipped.** Besides `dont_cache()` and `Config::enabled = false`, a run
+  goes straight to the database when the task is inside a database transaction (its reads may
+  hold rows a rollback undoes; PHP caches them anyway), when the query runs on a handle from
+  `DatabaseManager::connect` (every such handle is named `on-demand`, so there's no stable
+  identity to key on), and when a tagged query would be stored in a failover store. Checking for
+  a transaction registers a no-op `db::after_commit` callback (laravel-rust 0.1 has no other way
+  to ask), so inside a transaction each cached run holds one in memory until the commit: use
+  `dont_cache()` for bulk reads inside long transactions, which skips the check.
 - **Tags.** `laravel-rust` 0.1 has no tagged cache, so tags are versioned the way Laravel's
   `TaggedCache` works on stores without native tags (and the way `spatie-laravel-responsecache`
   does it on this framework): each tag has a version under `{scope}leqc-tags:{tag}`, the versions
   of a query's tags go into its key, and flushing a tag writes a new version. Old entries are
-  never read again and expire with their TTL. This works on every store (memory, database,
-  Redis, failover).
+  never read again and expire with their TTL. This works on memory, database and Redis stores.
+  A failover store isn't reliable for versions (a flush during an outage of the primary reaches
+  only the backup, and the primary's old version comes back when it recovers), so tagged
+  queries aren't cached in one, and flushing one is a best-effort write that never fails.
+  Failover stores are found in the cache configuration; an application that replaces stores
+  with `CacheManager::add_store` lists its failover stores in `Config::failover_stores`.
 - **Flush on write.** `flush_on_write::<M>` registers listeners for `Created<M>`, `Updated<M>` and
   `Deleted<M>`. Inside a transaction the framework runs them after the commit (the reference app does this
-  by hand with `DB::afterCommit`).
+  by hand with `DB::afterCommit`). As in PHP, they flush only the model's own store
+  (`query_cache_store()`, or the default one).
 - **Prefix and tenancy.** `Config::scope` is a hook that returns a segment for the current context
-  (a tenant id, say). It goes in front of entry keys **and** tag keys, so tenants neither read
-  each other's results nor flush each other's tags. The tenancy crate can plug in here:
+  (a tenant id, say). It goes in front of entry keys **and** tag keys, with `%` and `:` escaped
+  (in tags too) so its boundary stays unambiguous, so tenants neither read each other's results nor flush each
+  other's tags. The tenancy crate can plug in here:
 
   ```rust
   laravel_query_cache::update(|config| {
@@ -113,7 +135,8 @@ laravel_query_cache::flush_tags(&["report"]).await?;
 
 `laravel_query_cache::configure(Config { .. })` / `update(|c| ..)` set process-wide defaults:
 `enabled` (switches the cache off; flushing still works), `store`, `prefix` (`leqc`),
-`tag_namespace` (`leqc-tags`), `forever` (5 years, because stores need a finite TTL) and `scope`.
+`tag_namespace` (`leqc-tags`), `forever` (5 years, because stores need a finite TTL), `scope` and
+`failover_stores`.
 
 ## Differences from the PHP package
 
@@ -144,9 +167,14 @@ Gaps, mostly because `laravel-rust` 0.1 has no hook to swap the query builder:
 - **No events on query writes.** `Post::query().filter(..).delete()`, `insert`, `upsert` and
   `db::table(..).update(..)` dispatch no model events (same as Eloquent mass updates), so flush
   after them yourself.
+- **Other stores aren't flushed by writes.** As in PHP, a query that picks another store with
+  `.cache_store("redis")` isn't flushed when the model is written: call
+  `flush_tags_in(Some("redis"), &tags)`, or override `invalidate_query_cache` to flush every
+  store the model's queries use. the reference app doesn't use `cacheDriver`.
 - **Flushing doesn't delete entries.** It rotates tag versions; stale entries stay until their TTL.
   Size `forever` and Redis `maxmemory-policy` accordingly.
-- **Global settings.** `Config` is process-wide, not per `Application`.
+- **Global settings.** `Config` is process-wide, not per `Application`. `update` is meant for
+  boot time: two concurrent calls may overwrite each other.
 - **Models must derive `Deserialize`**, and fields skipped when serializing don't come
   back from the cache.
 

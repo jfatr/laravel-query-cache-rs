@@ -73,6 +73,12 @@ pub trait QueryCacheable: Model + Serialize + DeserializeOwned + Send + Sync + '
     /// [`query_cache_tags_to_invalidate`](Self::query_cache_tags_to_invalidate); override it to
     /// do what a custom PHP observer did.
     ///
+    /// The flush rotates the tags only in [`query_cache_store`](Self::query_cache_store) (or the
+    /// default store), as PHP's observer only flushes the model's `$cacheDriver`: a query that
+    /// picks another store with `cache_store(..)` isn't flushed by model writes. Flush that store
+    /// with [`flush_tags_in`](crate::flush_tags_in), or override this method to flush every store
+    /// the model's queries use.
+    ///
     /// # Errors
     ///
     /// Fails, as PHP does, when there are no tags to invalidate, or when the store fails.
@@ -136,7 +142,8 @@ pub trait QueryCacheable: Model + Serialize + DeserializeOwned + Send + Sync + '
 /// The listeners call [`QueryCacheable::invalidate_query_cache`]. Inside a transaction they run
 /// after the commit, like Laravel's `DB::afterCommit`. Writes through a query
 /// (`Post::query().filter(..).delete()`, `insert`, `upsert`) dispatch no model events, so flush
-/// those yourself.
+/// those yourself. As in PHP, only the model's own store is flushed: queries that pick another
+/// store with `cache_store(..)` need [`flush_tags_in`](crate::flush_tags_in).
 pub fn flush_on_write<M: QueryCacheable>(events: &mut Dispatcher) {
     events
         .listen(on_created::<M>)

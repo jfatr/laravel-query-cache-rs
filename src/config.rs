@@ -32,6 +32,11 @@ pub struct Config {
     pub forever: Duration,
     /// Optional hook that adds a segment in front of every key; see [`KeyScope`].
     pub scope: Option<KeyScope>,
+    /// The cache stores to treat as failover stores, in which tagged queries aren't cached.
+    /// `None`, the default, reads it from the cache configuration (`cache.stores`). laravel-rust
+    /// can't tell what a store replaced with `CacheManager::add_store` is, so an application that
+    /// replaces stores at boot lists its failover stores here (`Some(vec![])` for none).
+    pub failover_stores: Option<Vec<String>>,
 }
 
 impl Default for Config {
@@ -43,6 +48,7 @@ impl Default for Config {
             tag_namespace: "leqc-tags".to_owned(),
             forever: Duration::from_secs(5 * 365 * 24 * 60 * 60),
             scope: None,
+            failover_stores: None,
         }
     }
 }
@@ -56,19 +62,29 @@ impl fmt::Debug for Config {
             .field("tag_namespace", &self.tag_namespace)
             .field("forever", &self.forever)
             .field("scope", &self.scope.as_ref().map(|_| "Fn"))
+            .field("failover_stores", &self.failover_stores)
             .finish()
     }
 }
 
 impl Config {
     /// The current key scope segment, including its trailing `:`, or an empty string.
+    ///
+    /// `%` and `:` in the segment are escaped, so the first `:` of a key always ends the scope:
+    /// the scope `eu` with the prefix `west:report` and the scope `eu:west` with the prefix
+    /// `report` can't produce the same key.
     pub(crate) fn scope_segment(&self) -> String {
         self.scope
             .as_ref()
             .and_then(|scope| scope())
-            .map(|segment| format!("{segment}:"))
+            .map(|segment| format!("{}:", escape(&segment)))
             .unwrap_or_default()
     }
+}
+
+/// `value` with `%` and `:` escaped, so it never holds the `:` that separates key segments.
+pub(crate) fn escape(value: &str) -> String {
+    value.replace('%', "%25").replace(':', "%3A")
 }
 
 static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
@@ -78,12 +94,14 @@ pub fn configure(config: Config) {
     *CONFIG.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(config));
 }
 
-/// Change the process-wide settings in place.
+/// Change the process-wide settings.
+///
+/// The closure runs on a copy, without holding any lock, so it may call [`config`]. Meant for
+/// boot time: two `update`s running at once may overwrite each other (the last one wins).
 pub fn update(change: impl FnOnce(&mut Config)) {
-    let mut guard = CONFIG.write().unwrap_or_else(PoisonError::into_inner);
-    let mut config = guard.as_deref().cloned().unwrap_or_default();
+    let mut config = Config::clone(&config());
     change(&mut config);
-    *guard = Some(Arc::new(config));
+    *CONFIG.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(config));
 }
 
 /// The current process-wide settings.

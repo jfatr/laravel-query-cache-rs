@@ -23,6 +23,7 @@ mod config;
 mod model;
 mod query;
 mod tags;
+mod transaction;
 mod ttl;
 
 pub use config::{Config, KeyScope, config, configure, update};

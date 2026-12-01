@@ -7,19 +7,43 @@
 //! with their TTL.
 
 use laravel::cache::Repository;
+use laravel::config::cache::StoreConfig;
 
-use crate::config::{Config, config};
+use crate::config::{Config, config, escape};
 
-/// The repository that the query cache uses for `store`, or the configured default.
-pub(crate) fn repository(store: Option<&str>, config: &Config) -> laravel::Result<Repository> {
-    match store.or(config.store.as_deref()) {
-        Some(name) => laravel::cache::store(name),
-        None => laravel::cache::manager().default_store(),
-    }
+/// The store the query cache uses, and whether tag versions can be trusted in it.
+pub(crate) struct Store {
+    pub(crate) repository: Repository,
+    /// A failover store writes to whichever member answers first. A tag version written while
+    /// the primary is down reaches only the backup, and the primary's old version selects stale
+    /// entries again once it recovers, so tagged entries are never cached in one.
+    pub(crate) failover: bool,
 }
 
+/// The store that the query cache uses for `store`, or the configured default.
+pub(crate) fn repository(store: Option<&str>, config: &Config) -> laravel::Result<Store> {
+    let name = match store.or(config.store.as_deref()) {
+        Some(name) => name.to_owned(),
+        None => laravel::cache::manager().default_store_name().to_owned(),
+    };
+    let repository = laravel::cache::store(&name)?;
+    let failover = match &config.failover_stores {
+        Some(stores) => stores.contains(&name),
+        None => matches!(
+            laravel::config().cache.stores.get(&name),
+            Some(StoreConfig::Failover(_))
+        ),
+    };
+    Ok(Store {
+        repository,
+        failover,
+    })
+}
+
+/// `{scope}{namespace}:{tag}`, with the tag escaped as the scope is: neither holds a `:`, so
+/// the number of `:` tells a scoped key from an unscoped one and the pieces can't shift.
 fn tag_key(config: &Config, scope: &str, tag: &str) -> String {
-    format!("{scope}{}:{tag}", config.tag_namespace)
+    format!("{scope}{}:{}", config.tag_namespace, escape(tag))
 }
 
 fn new_version() -> String {
@@ -71,21 +95,30 @@ pub async fn flush_tags<T: AsRef<str>>(tags: &[T]) -> laravel::Result<()> {
 
 /// [`flush_tags`] on a named store (PHP's `cacheDriver`).
 ///
+/// On a failover store the query cache never caches tagged queries, so the flush is only a
+/// best-effort write that never fails: a model's write listeners must not break the write.
+///
 /// # Errors
 ///
 /// Fails when the store can't be resolved or written.
 pub async fn flush_tags_in<T: AsRef<str>>(store: Option<&str>, tags: &[T]) -> laravel::Result<()> {
     let config = config();
-    let repository = repository(store, &config)?;
+    let Store {
+        repository,
+        failover,
+    } = repository(store, &config)?;
     let scope = config.scope_segment();
     for tag in tags {
-        repository
+        let written = repository
             .put(
                 &tag_key(&config, &scope, tag.as_ref()),
                 new_version(),
                 config.forever,
             )
-            .await?;
+            .await;
+        if !failover {
+            written?;
+        }
     }
     Ok(())
 }

@@ -302,7 +302,7 @@ async fn a_named_store_is_used_and_flushed_on_its_own() -> laravel::Result<()> {
 }
 
 #[laravel::test(app = sqlite)]
-async fn inside_a_transaction_the_flush_waits_for_the_commit() -> laravel::Result<()> {
+async fn inside_a_transaction_the_cache_is_bypassed() -> laravel::Result<()> {
     let count = || Post::query().cached();
     assert_eq!(count().count().await?, 3);
 
@@ -313,11 +313,97 @@ async fn inside_a_transaction_the_flush_waits_for_the_commit() -> laravel::Resul
             views: 3
         })
         .await?;
-        // The listener is held until the commit, as `DB::afterCommit` in the reference app.
-        assert_eq!(count().count().await?, 3);
+        // Inside the transaction the query reads the database, not the cache...
+        assert_eq!(count().count().await?, 4);
         Ok(())
     })
     .await?;
+    // ...and the flush listener ran after the commit.
     assert_eq!(count().count().await?, 4);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_rolled_back_read_never_reaches_the_cache() -> laravel::Result<()> {
+    let titled = || {
+        db::table("posts")
+            .filter(col("title").eq("Ghost"))
+            .cache_for(60)
+    };
+    let rolled_back: laravel::Result<()> = db::transaction(async |_tx| {
+        db::table("posts")
+            .insert(
+                db::Values::new()
+                    .set("user_id", 1)
+                    .set("title", "Ghost")
+                    .set("views", 0),
+            )
+            .await?;
+        assert_eq!(titled().count().await?, 1);
+        Err(laravel::Error::msg("roll back"))
+    })
+    .await;
+    assert!(rolled_back.is_err());
+    assert_eq!(titled().count().await?, 0);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn models_from_the_cache_keep_their_connection() -> laravel::Result<()> {
+    use laravel::model::Model;
+
+    let fresh = Post::query().filter(Post::id.eq(1)).first().await?.unwrap();
+    let query = || Post::query().filter(Post::id.eq(1)).cached();
+    let missed = query().first().await?.unwrap();
+    let hit = query().first().await?.unwrap();
+    let found = Post::cached().find(1).await?.unwrap();
+    let listed = Post::cached().get().await?;
+
+    let name = fresh.__connection().name();
+    assert!(name.is_some());
+    assert_eq!(missed.__connection().name(), name);
+    assert_eq!(hit.__connection().name(), name);
+    assert_eq!(found.__connection().name(), name);
+    assert!(listed.iter().all(|post| post.__connection().name() == name));
+    Ok(())
+}
+
+#[derive(db::FromRow, serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+struct Views {
+    id: i64,
+    views: i64,
+}
+
+#[laravel::test(app = sqlite)]
+async fn raw_queries_cache_each_row_type_apart() -> laravel::Result<()> {
+    let posts = || db::table("posts").order_by("id").cache_for(60);
+    assert_ne!(
+        posts().cache_key_for::<Row>("get").await?,
+        posts().cache_key_for::<Views>("get").await?
+    );
+    let rows: Vec<Row> = posts().get().await?;
+    let views: Vec<Views> = posts().get().await?;
+    assert_eq!(rows[0].title, "Rust");
+    assert_eq!(views[0].views, 10);
+    let titles: Vec<String> = posts().pluck("title").await?;
+    let counts: Vec<i64> = posts().pluck("views").await?;
+    assert_eq!((titles[0].as_str(), counts[0]), ("Rust", 10));
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_failover_store_never_caches_tagged_queries() -> laravel::Result<()> {
+    // The framework's default config has a `failover` store (database, then memory).
+    let query = || {
+        Post::query()
+            .filter(Post::id.eq(2))
+            .cached()
+            .cache_store("failover")
+    };
+    assert_eq!(query().first().await?.unwrap().title, "PHP");
+    rename_silently("posts", 2, "title", "Hack").await?;
+    assert_eq!(query().first().await?.unwrap().title, "Hack");
+    // Flushing it never fails.
+    laravel_query_cache::flush_tags_in(Some("failover"), &["anything"]).await?;
     Ok(())
 }

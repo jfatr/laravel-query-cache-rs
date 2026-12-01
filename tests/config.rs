@@ -56,9 +56,24 @@ async fn global_settings_switch_prefix_and_scope_keys() -> laravel::Result<()> {
     tenant(Some("t1"));
     assert_eq!(bob().first().await?.unwrap().name, "Rob");
 
+    // A scope with a `:` is escaped, so its boundary stays clear.
+    tenant(Some("eu:west"));
+    assert!(
+        bob()
+            .cache_key("first")
+            .await?
+            .starts_with("eu%3Awest:app-qc:")
+    );
+
+    // `update` may read the settings from its closure.
+    laravel_query_cache::update(|config| {
+        config.prefix = format!("{}-2", laravel_query_cache::config().prefix)
+    });
+    assert_eq!(laravel_query_cache::config().prefix, "app-qc-2");
+
     // No tenant: unscoped keys.
     tenant(None);
-    assert!(bob().cache_key("first").await?.starts_with("app-qc:"));
+    assert!(bob().cache_key("first").await?.starts_with("app-qc-2:"));
     laravel_query_cache::configure(laravel_query_cache::Config::default());
     assert_eq!(laravel_query_cache::config().prefix, "leqc");
     Ok(())

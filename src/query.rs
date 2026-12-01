@@ -5,16 +5,16 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use laravel::cache::Repository;
 use laravel::db::{Builder, FromRow, IntoExpr};
 use laravel::model::{IntoEager, ModelList};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, config};
 use crate::model::QueryCacheable;
-use crate::tags::{repository, versions};
+use crate::tags::{Store, repository, versions};
+use crate::transaction::in_transaction;
 use crate::ttl::Ttl;
 
 type Load<M> =
@@ -204,6 +204,10 @@ impl<M> CachedQuery<M> {
     }
 
     /// Use a named cache store. PHP's `cacheDriver()`.
+    ///
+    /// Model writes registered with [`flush_on_write`](crate::flush_on_write) flush only the
+    /// model's own store, as in PHP, so entries this query stores in another one must be flushed
+    /// with [`flush_tags_in`](crate::flush_tags_in).
     pub fn cache_store(mut self, store: impl Into<String>) -> Self {
         self.store = Some(store.into());
         self
@@ -230,8 +234,12 @@ impl<M> CachedQuery<M> {
         tags
     }
 
-    /// The unhashed identity of the query for `method`: the connection, the method, the SQL and
-    /// its bindings. PHP's `generatePlainCacheKey()`.
+    /// The unhashed identity of the query for `method`: the connection, the query's model type,
+    /// the method, the SQL and its bindings. PHP's `generatePlainCacheKey()`.
+    ///
+    /// This is the key of `get`, `first`, `find`'s filtered query, `count` and `exists` of a
+    /// model query. Raw queries also put the row type in the key of `get` and `first` (see
+    /// [`CachedQuery::cache_key_for`]) and the column and type in the key of `value` and `pluck`.
     ///
     /// # Errors
     ///
@@ -242,32 +250,65 @@ impl<M> CachedQuery<M> {
 
     fn plain_key_with(&self, method: &str, extra: &str) -> laravel::Result<String> {
         let sql = self.query.to_sql()?;
-        let connection = match format!("{:?}", self.query.on) {
-            on if on == "Default" => laravel::db::manager().default_connection_name(),
-            on => on,
+        let connection = match self.connection() {
+            Connection::Named(name) => name,
+            Connection::OnDemand => "on-demand".to_owned(),
         };
         Ok(format!(
-            "{connection}|{method}|{extra}|{}|{:?}",
+            "{connection}|{}|{method}|{extra}|{}|{:?}",
+            std::any::type_name::<M>(),
             sql.text(),
             sql.bindings()
         ))
     }
 
-    /// The full key the query is stored under for `method`, including the current tag
+    /// Which connection the query runs on.
+    ///
+    /// The builder's connection (`Builder::on`) is a public field of an enum laravel-rust doesn't
+    /// export, so it's read through its `Debug` form: `Default`, `Named("x")`, or a handle
+    /// `Connection(.. { name: "x", .. })`. Every branch yields the name in its `Debug`-escaped
+    /// form, which is injective, so two distinct names never share an identity.
+    fn connection(&self) -> Connection {
+        let on = format!("{:?}", self.query.on);
+        if on == "Default" {
+            let name = laravel::db::manager().default_connection_name();
+            return Connection::Named(debug_literal(&name));
+        }
+        if let Some(name) = on.strip_prefix("Named(").and_then(quoted) {
+            return Connection::Named(name);
+        }
+        match on
+            .find("name: ")
+            .and_then(|at| quoted(&on[at + "name: ".len()..]))
+        {
+            // `DatabaseManager::connect` names every handle `on-demand`: two of them may point
+            // at different databases, even with the same URL (`sqlite::memory:`).
+            Some(name) if name == "on-demand" => Connection::OnDemand,
+            Some(name) => Connection::Named(name),
+            None => Connection::Named(on),
+        }
+    }
+
+    /// The full key the query is stored under for `method` (see
+    /// [`plain_cache_key`](Self::plain_cache_key) for which methods), including the current tag
     /// versions and key scope. PHP's `getCacheKey()`.
     ///
     /// # Errors
     ///
     /// Fails when the store can't be read or the query can't compile.
     pub async fn cache_key(&self, method: &str) -> laravel::Result<String> {
+        self.cache_key_with(method, "").await
+    }
+
+    async fn cache_key_with(&self, method: &str, extra: &str) -> laravel::Result<String> {
         let config = config();
         let store = repository(self.store.as_deref(), &config)?;
-        self.key_with(&store, &config, method, "").await
+        self.key_with(&store, &config, method, extra).await
     }
 
     async fn key_with(
         &self,
-        store: &Repository,
+        store: &Store,
         config: &Config,
         method: &str,
         extra: &str,
@@ -275,15 +316,12 @@ impl<M> CachedQuery<M> {
         let plain = self.plain_key_with(method, extra)?;
         let scope = config.scope_segment();
         let prefix = self.prefix.as_deref().unwrap_or(&config.prefix);
-        let versions = versions(store, config, &scope, &self.all_tags()).await?;
-        let namespace = versions.join("|");
+        let versions = versions(&store.repository, config, &scope, &self.all_tags()).await?;
+        // The prefix is hashed too, so a `:` inside it can't make two keys equal.
+        let namespace = format!("{scope}\n{prefix}\n{}", versions.join("|"));
         if self.plain_key {
-            let namespace = if namespace.is_empty() {
-                String::new()
-            } else {
-                format!("{}:", &digest(&namespace)[..16])
-            };
-            return Ok(format!("{scope}{prefix}:{namespace}{plain}"));
+            let namespace = &digest(&namespace)[..16];
+            return Ok(format!("{scope}{prefix}:{namespace}:{plain}"));
         }
         Ok(format!(
             "{scope}{prefix}:{}",
@@ -291,8 +329,19 @@ impl<M> CachedQuery<M> {
         ))
     }
 
-    /// Run `run` through the cache under the key of `method` and `extra`, unless the query
-    /// avoids the cache. PHP's `getFromQueryCache()`.
+    /// Whether this run has to skip the cache: the query or the settings say so, the task is in
+    /// a database transaction (its reads may hold rows a rollback undoes), the connection has
+    /// no stable identity, or tagged entries would live in a failover store.
+    async fn bypass(&self, config: &Config, store: &Store) -> bool {
+        self.avoid
+            || !config.enabled
+            || matches!(self.connection(), Connection::OnDemand)
+            || (store.failover && !self.all_tags().is_empty())
+            || in_transaction().await
+    }
+
+    /// Run `run` through the cache under the key of `method` and `extra`, unless the run
+    /// [bypasses](Self::bypass) the cache. PHP's `getFromQueryCache()`.
     async fn remember<T, F, Fut>(&self, method: &str, extra: &str, run: F) -> laravel::Result<T>
     where
         T: Serialize + DeserializeOwned,
@@ -304,9 +353,12 @@ impl<M> CachedQuery<M> {
             return run().await;
         }
         let store = repository(self.store.as_deref(), &config)?;
+        if self.bypass(&config, &store).await {
+            return run().await;
+        }
         let key = self.key_with(&store, &config, method, extra).await?;
         let ttl = self.ttl.unwrap_or(Ttl::Forever).duration(config.forever);
-        store.remember(&key, ttl, run).await
+        store.repository.remember(&key, ttl, run).await
     }
 
     /// Count the matching rows, through the cache.
@@ -330,6 +382,17 @@ impl<M> CachedQuery<M> {
 
 /// Raw queries (`db::table(..)`), whose rows you map into your own types.
 impl CachedQuery<()> {
+    /// The key `get::<T>()` or `first::<T>()` (`method`) stores under: a raw query's key also
+    /// depends on the row type, so two types never read each other's JSON.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store can't be read or the query can't compile.
+    pub async fn cache_key_for<T>(&self, method: &str) -> laravel::Result<String> {
+        self.cache_key_with(method, std::any::type_name::<T>())
+            .await
+    }
+
     /// Every matching row, through the cache. `T` must also serialize, to be stored.
     ///
     /// # Errors
@@ -339,7 +402,8 @@ impl CachedQuery<()> {
     where
         T: FromRow + Serialize + DeserializeOwned,
     {
-        self.remember("get", "", || self.query.get::<T>()).await
+        self.remember("get", std::any::type_name::<T>(), || self.query.get::<T>())
+            .await
     }
 
     /// The first matching row, through the cache.
@@ -351,7 +415,10 @@ impl CachedQuery<()> {
     where
         T: FromRow + Serialize + DeserializeOwned,
     {
-        self.remember("first", "", || self.query.first::<T>()).await
+        self.remember("first", std::any::type_name::<T>(), || {
+            self.query.first::<T>()
+        })
+        .await
     }
 
     /// One column of the first matching row, through the cache.
@@ -363,7 +430,8 @@ impl CachedQuery<()> {
     where
         T: laravel::db::Decode + Serialize + DeserializeOwned + Send + 'static,
     {
-        self.remember("value", column, || self.query.value::<T>(column.to_owned()))
+        let extra = format!("{column}|{}", std::any::type_name::<T>());
+        self.remember("value", &extra, || self.query.value::<T>(column.to_owned()))
             .await
     }
 
@@ -376,7 +444,8 @@ impl CachedQuery<()> {
     where
         T: laravel::db::Decode + Serialize + DeserializeOwned + Send + 'static,
     {
-        self.remember("pluck", column, || self.query.pluck::<T>(column.to_owned()))
+        let extra = format!("{column}|{}", std::any::type_name::<T>());
+        self.remember("pluck", &extra, || self.query.pluck::<T>(column.to_owned()))
             .await
     }
 }
@@ -423,7 +492,12 @@ impl<M: QueryCacheable> CachedQuery<M> {
     ///
     /// Fails when the query or the store fails.
     pub async fn get(&self) -> laravel::Result<Vec<M>> {
-        let models = self.remember("get", "", || self.query.get()).await?;
+        let models = self
+            .remember("get", "", || async {
+                Ok(Stored::of(self.query.get().await?))
+            })
+            .await?
+            .restored();
         self.loaded(models).await
     }
 
@@ -433,7 +507,12 @@ impl<M: QueryCacheable> CachedQuery<M> {
     ///
     /// Fails when the query or the store fails.
     pub async fn first(&self) -> laravel::Result<Option<M>> {
-        let model = self.remember("first", "", || self.query.first()).await?;
+        let model = self
+            .remember("first", "", || async {
+                Ok(Stored::of(self.query.first().await?))
+            })
+            .await?
+            .restored();
         self.loaded_one(model).await
     }
 
@@ -446,9 +525,101 @@ impl<M: QueryCacheable> CachedQuery<M> {
         let query = self
             .clone()
             .query(|query| query.filter(M::META.key.expr().eq(key)));
-        let model = query.remember("find", "", || query.query.first()).await?;
+        let model = query
+            .remember("find", "", || async {
+                Ok(Stored::of(query.query.first().await?))
+            })
+            .await?
+            .restored();
         self.loaded_one(model).await
     }
+}
+
+/// What a model query caches: the models and the connection they were read from.
+///
+/// `#[model]` leaves the connection out of the model's JSON, and a model that doesn't know its
+/// connection writes to the default one. So the cache keeps the name the framework gave the
+/// models when it read them, and gives it back to each model read from the cache, through the
+/// same `FromRow::__read_from` hook the framework's row reader calls.
+#[derive(Serialize, Deserialize)]
+struct Stored<T> {
+    connection: Option<String>,
+    value: T,
+}
+
+/// The models of a run method's result.
+trait Models<M> {
+    fn models(&mut self) -> &mut [M];
+}
+
+impl<M> Models<M> for Vec<M> {
+    fn models(&mut self) -> &mut [M] {
+        self
+    }
+}
+
+impl<M> Models<M> for Option<M> {
+    fn models(&mut self) -> &mut [M] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T> Stored<T> {
+    fn of<M: QueryCacheable>(mut value: T) -> Self
+    where
+        T: Models<M>,
+    {
+        let connection = value
+            .models()
+            .first()
+            .and_then(|model| model.__connection().name().map(str::to_owned));
+        Self { connection, value }
+    }
+
+    fn restored<M: QueryCacheable>(mut self) -> T
+    where
+        T: Models<M>,
+    {
+        if let Some(name) = &self.connection {
+            let name: Arc<str> = Arc::from(name.as_str());
+            for model in self.value.models() {
+                model.__read_from(&name);
+            }
+        }
+        self.value
+    }
+}
+
+/// Where a query runs, as far as the cache can tell.
+enum Connection {
+    /// A connection the application registered (or the default one), by name.
+    Named(String),
+    /// A handle from `DatabaseManager::connect`, which has no stable identity.
+    OnDemand,
+}
+
+/// The contents of the string literal at the start of `text`, as `Debug` printed it: escapes are
+/// kept as they are, so the result is the [`debug_literal`] of the original string.
+fn quoted(text: &str) -> Option<String> {
+    let mut chars = text.strip_prefix('"')?.chars();
+    let mut value = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(value),
+            '\\' => {
+                value.push(c);
+                value.push(chars.next()?);
+            }
+            c => value.push(c),
+        }
+    }
+    None
+}
+
+/// `name` escaped as `Debug` escapes a string, without the surrounding quotes.
+fn debug_literal(name: &str) -> String {
+    let literal = format!("{name:?}");
+    literal[1..literal.len() - 1].to_owned()
 }
 
 fn digest(value: &str) -> String {
