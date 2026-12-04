@@ -7,7 +7,7 @@ ported from [`rennokki/laravel-eloquent-query-cache`](https://github.com/renoki-
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.1" }
-laravel-query-cache = { path = "../laravel-query-cache-rs" }
+laravel-query-cache = { package = "laravel-query-cache-rs", version = "0.1" }
 ```
 
 The crate enables `laravel/database-sqlite` by default, because `laravel-rust` refuses the

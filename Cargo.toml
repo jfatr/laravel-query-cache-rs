@@ -1,13 +1,14 @@
 [package]
-name = "laravel-query-cache"
+name = "laravel-query-cache-rs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Query-level result caching for Laravel for Rust models and query builders, ported from rennokki/laravel-eloquent-query-cache"
+repository = "https://github.com/jfatr/laravel-query-cache-rs"
+readme = "README.md"
 license = "Apache-2.0"
 keywords = ["laravel", "cache", "query", "eloquent", "sql"]
 categories = ["caching", "database"]
-publish = false
 
 [lib]
 name = "laravel_query_cache"
