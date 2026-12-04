@@ -60,9 +60,7 @@ impl QueryCacheable for Country {
     }
 }
 
-pub fn migrations() -> db::Migrations {
-    db::migrations!("tests/migrations")
-}
+db::migrations!(pub fn migrations = "tests/migrations");
 
 /// An application on an in-memory SQLite database and the framework's `memory` cache store,
 /// with `Post` and `Country` flushed on write.

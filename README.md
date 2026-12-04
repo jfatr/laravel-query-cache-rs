@@ -1,13 +1,13 @@
 # laravel-query-cache
 
-Query-level result caching for [Laravel for Rust](https://docs.rs/laravel-rust) (`laravel-rust` 0.1),
+Query-level result caching for [Laravel for Rust](https://docs.rs/laravel-rust) (`laravel-rust` 0.2),
 ported from [`rennokki/laravel-eloquent-query-cache`](https://github.com/renoki-co/laravel-eloquent-query-cache)
 3.6.1, including vendored copies of it.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.1" }
-laravel-query-cache = { package = "laravel-query-cache-rs", version = "0.1" }
+laravel = { package = "laravel-rust", version = "0.2" }
+laravel-query-cache = { package = "laravel-query-cache-rs", version = "0.2" }
 ```
 
 The crate enables `laravel/database-sqlite` by default, because `laravel-rust` refuses the
@@ -101,10 +101,10 @@ laravel_query_cache::flush_tags(&["report"]).await?;
   hold rows a rollback undoes; PHP caches them anyway), when the query runs on a handle from
   `DatabaseManager::connect` (every such handle is named `on-demand`, so there's no stable
   identity to key on), and when a tagged query would be stored in a failover store. Checking for
-  a transaction registers a no-op `db::after_commit` callback (laravel-rust 0.1 has no other way
+  a transaction registers a no-op `db::after_commit` callback (laravel-rust 0.2 has no other way
   to ask), so inside a transaction each cached run holds one in memory until the commit: use
   `dont_cache()` for bulk reads inside long transactions, which skips the check.
-- **Tags.** `laravel-rust` 0.1 has no tagged cache, so tags are versioned the way Laravel's
+- **Tags.** `laravel-rust` 0.2 has no tagged cache, so tags are versioned the way Laravel's
   `TaggedCache` works on stores without native tags (and the way `spatie-laravel-responsecache`
   does it on this framework): each tag has a version under `{scope}leqc-tags:{tag}`, the versions
   of a query's tags go into its key, and flushing a tag writes a new version. Old entries are
@@ -146,7 +146,7 @@ flushing by model, by tag and per store; automatic flushing on create/update/del
 invalidation hook; raw `db::table` queries; the the reference app patch (Laravel 13 `whenBooted`), which
 doesn't apply because listeners are registered explicitly at boot.
 
-Gaps, mostly because `laravel-rust` 0.1 has no hook to swap the query builder:
+Gaps, mostly because `laravel-rust` 0.2 has no hook to swap the query builder:
 
 - **Opt-in at the call site.** PHP swaps the model's base builder, so with `$cacheFor` *every*
   query is cached, relations included. Here only queries that go through `.cached()`,

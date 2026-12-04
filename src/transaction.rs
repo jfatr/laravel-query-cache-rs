@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// the callback until the commit. A callback that hasn't run, or a registration that fails
 /// because the transaction already rolled back, means a transaction is open.
 ///
-/// The cost: laravel-rust 0.1.1 exports no way to ask without registering work, so inside a
+/// The cost: laravel-rust 0.2 exports no way to ask without registering work, so inside a
 /// transaction every cached run holds one no-op callback (and its context) in memory until the
 /// commit. Bulk reads inside long transactions should use `dont_cache()`, which skips the check.
 pub(crate) async fn in_transaction() -> bool {
