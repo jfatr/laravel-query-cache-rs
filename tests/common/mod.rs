@@ -34,7 +34,7 @@ impl QueryCacheable for Post {
     }
 }
 
-/// a typical app's usual shape: a Redis hash-tag prefix that doubles as the base tag.
+/// A common shape: a Redis hash-tag prefix that doubles as the base tag.
 #[model]
 #[derive(Deserialize)]
 pub struct Country {

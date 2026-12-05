@@ -2,7 +2,7 @@
 
 Query-level result caching for [Laravel for Rust](https://docs.rs/laravel-rust) (`laravel-rust` 0.2),
 ported from [`rennokki/laravel-eloquent-query-cache`](https://github.com/renoki-co/laravel-eloquent-query-cache)
-3.6.1, including vendored copies of it.
+3.6.1.
 
 ```toml
 [dependencies]
@@ -115,7 +115,7 @@ laravel_query_cache::flush_tags(&["report"]).await?;
   Failover stores are found in the cache configuration; an application that replaces stores
   with `CacheManager::add_store` lists its failover stores in `Config::failover_stores`.
 - **Flush on write.** `flush_on_write::<M>` registers listeners for `Created<M>`, `Updated<M>` and
-  `Deleted<M>`. Inside a transaction the framework runs them after the commit (the reference app does this
+  `Deleted<M>`. Inside a transaction the framework runs them after the commit (PHP apps usually do this
   by hand with `DB::afterCommit`). As in PHP, they flush only the model's own store
   (`query_cache_store()`, or the default one).
 - **Prefix and tenancy.** `Config::scope` is a hook that returns a segment for the current context
@@ -143,7 +143,7 @@ laravel_query_cache::flush_tags(&["report"]).await?;
 What's covered: TTL/forever/dont-cache per model and per query; keys built from the SQL and its
 bindings, hashed or plain; prefix per config, model and query; tags, base tags, appended tags;
 flushing by model, by tag and per store; automatic flushing on create/update/delete; a custom
-invalidation hook; raw `db::table` queries; the the reference app patch (Laravel 13 `whenBooted`), which
+invalidation hook; raw `db::table` queries; the Laravel 13 `whenBooted` patch, which
 doesn't apply because listeners are registered explicitly at boot.
 
 Gaps, mostly because `laravel-rust` 0.2 has no hook to swap the query builder:
@@ -161,16 +161,16 @@ Gaps, mostly because `laravel-rust` 0.2 has no hook to swap the query builder:
   through the cache yet.
 - **Not ported:** `useWritePdo()` disabling the cache (the builder hides that flag),
   `selectSub()` adding the subquery's tags, the `belongsToMany`/`morphToMany` pivot events (the
-  framework doesn't dispatch them; the reference app doesn't use them either), `cacheForValue()`-style
-  callbacks that receive the builder (static methods cover a typical app's uses), and `DateTime` TTLs
-  (the reference app passes only ints).
+  framework doesn't dispatch them), `cacheForValue()`-style
+  callbacks that receive the builder (static methods cover the common uses), and `DateTime` TTLs
+  (pass seconds instead).
 - **No events on query writes.** `Post::query().filter(..).delete()`, `insert`, `upsert` and
   `db::table(..).update(..)` dispatch no model events (same as Eloquent mass updates), so flush
   after them yourself.
 - **Other stores aren't flushed by writes.** As in PHP, a query that picks another store with
   `.cache_store("redis")` isn't flushed when the model is written: call
   `flush_tags_in(Some("redis"), &tags)`, or override `invalidate_query_cache` to flush every
-  store the model's queries use. the reference app doesn't use `cacheDriver`.
+  store the model's queries use.
 - **Flushing doesn't delete entries.** It rotates tag versions; stale entries stay until their TTL.
   Size `forever` and Redis `maxmemory-policy` accordingly.
 - **Global settings.** `Config` is process-wide, not per `Application`. `update` is meant for
