@@ -13,7 +13,7 @@ fn scoped(segment: Option<&'static str>) {
     });
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn flushing_an_unscoped_tag_leaves_a_scoped_tag_alone() -> laravel::Result<()> {
     let query = || db::table("posts").cache_for(60).cache_tags(["report"]);
 

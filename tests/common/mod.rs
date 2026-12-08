@@ -62,13 +62,26 @@ impl QueryCacheable for Country {
 
 db::migrations!(pub fn migrations = "tests/migrations");
 
-/// An application on an in-memory SQLite database and the framework's `memory` cache store,
-/// with `Post` and `Country` flushed on write.
-pub fn sqlite() -> Application {
+/// The application the tests run on, with the framework's `memory` cache store and `Post` and
+/// `Country` flushed on write: PostgreSQL when `POSTGRES_URL` is set, else MySQL when `MYSQL_URL`
+/// is set, else in-memory SQLite. A server run needs the driver's feature and `--test-threads=1`,
+/// because every test refreshes the one server database.
+pub fn app() -> Application {
+    if let Ok(url) = std::env::var("POSTGRES_URL") {
+        on("pgsql", &url)
+    } else if let Ok(url) = std::env::var("MYSQL_URL") {
+        on("mysql", &url)
+    } else {
+        on("sqlite", "sqlite::memory:")
+    }
+}
+
+/// The application on the database at `url`.
+pub fn on(connection: &str, url: &str) -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", connection)
+        .with_env("DATABASE_URL", url)
         .with_env("CACHE_STORE", "memory")
         .with_migrations(migrations())
         .refresh_database()
@@ -81,23 +94,41 @@ pub fn sqlite() -> Application {
 }
 
 async fn seed() -> laravel::Result<()> {
+    // Explicit ids: on PostgreSQL and MySQL the database outlives each test, and its
+    // auto-increment keeps counting, so generated ids would drift from the ids the tests name.
     laravel::model::without_events(async {
-        create!(User { name: "Ann" }).await?;
-        create!(User { name: "Bob" }).await?;
-        for (user_id, title, views) in [(1, "Rust", 10), (1, "PHP", 30), (2, "Go", 20)] {
+        create!(User { id: 1, name: "Ann" }).await?;
+        create!(User { id: 2, name: "Bob" }).await?;
+        for (id, user_id, title, views) in [(1, 1, "Rust", 10), (2, 1, "PHP", 30), (3, 2, "Go", 20)]
+        {
             create!(Post {
+                id,
                 user_id,
                 title,
                 views
             })
             .await?;
         }
-        for code in ["ES", "FR"] {
-            create!(Country { code }).await?;
+        for (id, code) in [(1, "ES"), (2, "FR")] {
+            create!(Country { id, code }).await?;
         }
         Ok::<_, laravel::Error>(())
     })
-    .await
+    .await?;
+    // MySQL moves its auto-increment past an explicit id; PostgreSQL's sequences need a nudge so
+    // the rows a test creates don't reuse the seeded ids.
+    let connection = db::default_connection()?;
+    if connection.driver() == db::Driver::Postgres {
+        connection
+            .query(
+                "select setval(pg_get_serial_sequence('users', 'id'), 2), \
+                 setval(pg_get_serial_sequence('posts', 'id'), 3), \
+                 setval(pg_get_serial_sequence('countries', 'id'), 2)",
+            )
+            .select()
+            .await?;
+    }
+    Ok(())
 }
 
 /// Change a row behind the cache's back: a query write dispatches no model events.

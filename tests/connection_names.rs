@@ -25,7 +25,7 @@ async fn registered(name: &str, rows: u32) -> laravel::Result<db::Connection> {
     Ok(connection)
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn connection_names_that_differ_by_an_escaped_character_keep_separate_entries()
 -> laravel::Result<()> {
     let first = registered("report\nwest", 1).await?;
@@ -39,7 +39,7 @@ async fn connection_names_that_differ_by_an_escaped_character_keep_separate_entr
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn the_default_connection_by_name_and_by_default_shares_a_key() -> laravel::Result<()> {
     let name = laravel::db::manager().default_connection_name();
     let by_default = laravel::db::table("posts")

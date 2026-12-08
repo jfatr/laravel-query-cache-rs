@@ -186,8 +186,17 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Tests use `#[laravel::test(app = sqlite)]` with an in-memory SQLite database and the framework's
-`memory` cache store (`tests/common/mod.rs`).
+Tests use `#[laravel::test(app = app)]` with an in-memory SQLite database and the framework's
+`memory` cache store (`tests/common/mod.rs`). The same tests run on PostgreSQL or MySQL when a
+server URL is set, with the driver's feature and one thread (every test refreshes the one server
+database):
+
+```sh
+POSTGRES_URL=postgres://postgres:postgres@localhost/query_cache \
+    cargo test --features database-postgres -- --test-threads=1
+MYSQL_URL=mysql://root:root@localhost/query_cache \
+    cargo test --features database-mysql -- --test-threads=1
+```
 
 ## License
 

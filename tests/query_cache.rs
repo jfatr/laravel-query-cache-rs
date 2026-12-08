@@ -12,7 +12,7 @@ fn titles(posts: &[Post]) -> Vec<&str> {
     posts.iter().map(|post| post.title.as_str()).collect()
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn model_queries_with_a_default_ttl_are_cached_until_flushed() -> laravel::Result<()> {
     let query = || Post::query().order_by(Post::id).cached();
 
@@ -30,7 +30,7 @@ async fn model_queries_with_a_default_ttl_are_cached_until_flushed() -> laravel:
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_model_without_a_ttl_is_cached_only_when_the_query_asks() -> laravel::Result<()> {
     let first = || User::query().order_by(User::id);
     assert!(first().cached().should_avoid_cache());
@@ -57,7 +57,7 @@ async fn a_model_without_a_ttl_is_cached_only_when_the_query_asks() -> laravel::
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn keys_come_from_the_sql_and_its_bindings() -> laravel::Result<()> {
     let views_over = |n: i64| Post::query().filter(Post::views.gt(n)).cached();
 
@@ -93,7 +93,7 @@ async fn keys_come_from_the_sql_and_its_bindings() -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_model_prefix_and_base_tags_are_used_by_its_queries() -> laravel::Result<()> {
     let codes = || Country::query().order_by(Country::id).cached();
     let key = codes().cache_key("get").await?;
@@ -120,7 +120,7 @@ impl PluckCodes for laravel_query_cache::CachedQuery<Country> {
     }
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn tags_flush_only_the_queries_that_carry_them() -> laravel::Result<()> {
     let tagged = |tag: &str| {
         User::query()
@@ -150,7 +150,7 @@ async fn tags_flush_only_the_queries_that_carry_them() -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn creating_updating_and_deleting_a_model_flushes_its_queries(
     app: Application,
 ) -> laravel::Result<()> {
@@ -182,7 +182,7 @@ async fn creating_updating_and_deleting_a_model_flushes_its_queries(
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_custom_invalidation_flushes_its_own_tags() -> laravel::Result<()> {
     let spain = || {
         Country::query()
@@ -210,7 +210,7 @@ async fn a_custom_invalidation_flushes_its_own_tags() -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn find_and_relations_load_around_the_cache() -> laravel::Result<()> {
     let ann = || User::cache_query_for(60).with(User::posts);
 
@@ -245,7 +245,7 @@ struct Row {
     title: String,
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn raw_query_builder_queries_are_cached_too() -> laravel::Result<()> {
     let posts = || {
         db::table("posts")
@@ -285,7 +285,7 @@ async fn raw_query_builder_queries_are_cached_too() -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_named_store_is_used_and_flushed_on_its_own() -> laravel::Result<()> {
     let query = || {
         User::query()
@@ -301,7 +301,7 @@ async fn a_named_store_is_used_and_flushed_on_its_own() -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn inside_a_transaction_the_cache_is_bypassed() -> laravel::Result<()> {
     let count = || Post::query().cached();
     assert_eq!(count().count().await?, 3);
@@ -323,7 +323,7 @@ async fn inside_a_transaction_the_cache_is_bypassed() -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_rolled_back_read_never_reaches_the_cache() -> laravel::Result<()> {
     let titled = || {
         db::table("posts")
@@ -348,7 +348,7 @@ async fn a_rolled_back_read_never_reaches_the_cache() -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn models_from_the_cache_keep_their_connection() -> laravel::Result<()> {
     use laravel::model::Model;
 
@@ -374,7 +374,7 @@ struct Views {
     views: i64,
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn raw_queries_cache_each_row_type_apart() -> laravel::Result<()> {
     let posts = || db::table("posts").order_by("id").cache_for(60);
     assert_ne!(
@@ -391,7 +391,7 @@ async fn raw_queries_cache_each_row_type_apart() -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_failover_store_never_caches_tagged_queries() -> laravel::Result<()> {
     // The framework's default config has a `failover` store (database, then memory).
     let query = || {

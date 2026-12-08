@@ -13,7 +13,7 @@ fn scoped(segment: &'static str) {
     });
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_scope_and_a_prefix_with_colons_dont_share_a_key() -> laravel::Result<()> {
     let query = |prefix: &str| db::table("posts").cache_for(60).cache_prefix(prefix);
 
