@@ -7,7 +7,7 @@ use laravel::config::database::ConnectionConfig;
 use laravel::db;
 use laravel_query_cache::CacheQuery;
 
-async fn on_demand(rows: u32) -> laravel::Result<db::AnyConnection> {
+async fn on_demand(rows: u32) -> laravel::Result<db::Connection> {
     let mut config = ConnectionConfig::new("sqlite::memory:");
     config.max_connections = 1;
     let connection = db::manager().connect(config)?;
