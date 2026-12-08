@@ -6,7 +6,7 @@ use common::*;
 use laravel::cache::MemoryStore;
 use laravel_query_cache::CacheQuery;
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_failover_store_replaced_by_a_memory_store_caches_tagged_queries() -> laravel::Result<()>
 {
     // The framework's default config defines `failover`; the application swaps in a memory store.

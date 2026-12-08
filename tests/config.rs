@@ -14,7 +14,7 @@ fn tenant(id: Option<&str>) {
     *TENANT.lock().unwrap() = id.map(str::to_owned);
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn global_settings_switch_prefix_and_scope_keys() -> laravel::Result<()> {
     let bob = || User::query().filter(User::id.eq(2)).cache_for(60);
 

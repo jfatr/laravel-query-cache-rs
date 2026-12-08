@@ -24,7 +24,7 @@ async fn on_demand(rows: u32) -> laravel::Result<db::Connection> {
     Ok(connection)
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn two_on_demand_connections_keep_separate_entries() -> laravel::Result<()> {
     let first = on_demand(1).await?;
     let second = on_demand(3).await?;
