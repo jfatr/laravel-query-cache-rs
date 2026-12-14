@@ -407,3 +407,18 @@ async fn a_failover_store_never_caches_tagged_queries() -> laravel::Result<()> {
     laravel_query_cache::flush_tags_in(Some("failover"), &["anything"]).await?;
     Ok(())
 }
+
+#[laravel::test(app = app)]
+async fn duplicate_tags_and_base_tags_share_a_cache_key() -> laravel::Result<()> {
+    let query = || db::table("posts").cached();
+    let repeated = query()
+        .cache_tags(["z", "a", "z"])
+        .cache_base_tags(["a", "b"]);
+    let unique = query().cache_tags(["b", "z", "a"]);
+    assert_eq!(repeated.all_tags(), ["a", "b", "z"]);
+    assert_eq!(
+        repeated.cache_key("count").await?,
+        unique.cache_key("count").await?
+    );
+    Ok(())
+}

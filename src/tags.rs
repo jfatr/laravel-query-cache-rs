@@ -55,7 +55,7 @@ pub(crate) async fn versions(
     store: &Repository,
     config: &Config,
     scope: &str,
-    tags: &[String],
+    tags: &[&str],
 ) -> laravel::Result<Vec<String>> {
     if tags.is_empty() {
         return Ok(Vec::new());

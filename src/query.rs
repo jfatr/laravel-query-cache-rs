@@ -228,8 +228,17 @@ impl<M> CachedQuery<M> {
     /// The query's tags and base tags, deduplicated and sorted.
     #[must_use]
     pub fn all_tags(&self) -> Vec<String> {
-        let mut tags: Vec<String> = self.tags.iter().chain(&self.base_tags).cloned().collect();
-        tags.sort();
+        self.sorted_tags().into_iter().map(str::to_owned).collect()
+    }
+
+    fn sorted_tags(&self) -> Vec<&str> {
+        let mut tags: Vec<_> = self
+            .tags
+            .iter()
+            .chain(&self.base_tags)
+            .map(String::as_str)
+            .collect();
+        tags.sort_unstable();
         tags.dedup();
         tags
     }
@@ -316,7 +325,7 @@ impl<M> CachedQuery<M> {
         let plain = self.plain_key_with(method, extra)?;
         let scope = config.scope_segment();
         let prefix = self.prefix.as_deref().unwrap_or(&config.prefix);
-        let versions = versions(&store.repository, config, &scope, &self.all_tags()).await?;
+        let versions = versions(&store.repository, config, &scope, &self.sorted_tags()).await?;
         // The prefix is hashed too, so a `:` inside it can't make two keys equal.
         let namespace = format!("{scope}\n{prefix}\n{}", versions.join("|"));
         if self.plain_key {
@@ -336,7 +345,7 @@ impl<M> CachedQuery<M> {
         self.avoid
             || !config.enabled
             || matches!(self.connection(), Connection::OnDemand)
-            || (store.failover && !self.all_tags().is_empty())
+            || (store.failover && (!self.tags.is_empty() || !self.base_tags.is_empty()))
             || in_transaction().await
     }
 
