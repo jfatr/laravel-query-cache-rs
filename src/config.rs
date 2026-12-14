@@ -1,7 +1,7 @@
 //! Process-wide defaults, and the hook that scopes keys (for example per tenant).
 
 use std::fmt;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::time::Duration;
 
 /// Resolves an extra key segment for the current context, such as the current tenant's id.
@@ -87,11 +87,11 @@ pub(crate) fn escape(value: &str) -> String {
     value.replace('%', "%25").replace(':', "%3A")
 }
 
-static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
+static CONFIG: LazyLock<RwLock<Arc<Config>>> = LazyLock::new(RwLock::default);
 
 /// Replace the process-wide settings. Call it once while the application boots.
 pub fn configure(config: Config) {
-    *CONFIG.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(config));
+    *CONFIG.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
 }
 
 /// Change the process-wide settings.
@@ -101,7 +101,7 @@ pub fn configure(config: Config) {
 pub fn update(change: impl FnOnce(&mut Config)) {
     let mut config = Config::clone(&config());
     change(&mut config);
-    *CONFIG.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(config));
+    *CONFIG.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
 }
 
 /// The current process-wide settings.
@@ -111,5 +111,4 @@ pub fn config() -> Arc<Config> {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
-        .unwrap_or_default()
 }

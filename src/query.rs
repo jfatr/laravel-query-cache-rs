@@ -254,12 +254,17 @@ impl<M> CachedQuery<M> {
     ///
     /// Fails when the query's connection can't be resolved or the query can't compile.
     pub fn plain_cache_key(&self, method: &str) -> laravel::Result<String> {
-        self.plain_key_with(method, "")
+        self.plain_key_with(method, "", self.connection())
     }
 
-    fn plain_key_with(&self, method: &str, extra: &str) -> laravel::Result<String> {
+    fn plain_key_with(
+        &self,
+        method: &str,
+        extra: &str,
+        connection: Connection,
+    ) -> laravel::Result<String> {
         let sql = self.query.to_sql()?;
-        let connection = match self.connection() {
+        let connection = match connection {
             Connection::Named(name) => name,
             Connection::OnDemand => "on-demand".to_owned(),
         };
@@ -312,7 +317,8 @@ impl<M> CachedQuery<M> {
     async fn cache_key_with(&self, method: &str, extra: &str) -> laravel::Result<String> {
         let config = config();
         let store = repository(self.store.as_deref(), &config)?;
-        self.key_with(&store, &config, method, extra).await
+        self.key_with(&store, &config, method, extra, self.connection())
+            .await
     }
 
     async fn key_with(
@@ -321,51 +327,64 @@ impl<M> CachedQuery<M> {
         config: &Config,
         method: &str,
         extra: &str,
+        connection: Connection,
     ) -> laravel::Result<String> {
-        let plain = self.plain_key_with(method, extra)?;
+        let plain = self.plain_key_with(method, extra, connection)?;
         let scope = config.scope_segment();
         let prefix = self.prefix.as_deref().unwrap_or(&config.prefix);
         let versions = versions(&store.repository, config, &scope, &self.sorted_tags()).await?;
         // The prefix is hashed too, so a `:` inside it can't make two keys equal.
-        let namespace = format!("{scope}\n{prefix}\n{}", versions.join("|"));
+        let mut digest = Sha256::new();
+        digest.update(scope.as_bytes());
+        digest.update(b"\n");
+        digest.update(prefix.as_bytes());
+        digest.update(b"\n");
+        for (index, version) in versions.iter().enumerate() {
+            if index != 0 {
+                digest.update(b"|");
+            }
+            digest.update(version.as_bytes());
+        }
         if self.plain_key {
-            let namespace = &digest(&namespace)[..16];
+            let namespace = hex::encode(&digest.finalize()[..8]);
             return Ok(format!("{scope}{prefix}:{namespace}:{plain}"));
         }
+        digest.update(b"\n");
+        digest.update(plain.as_bytes());
         Ok(format!(
             "{scope}{prefix}:{}",
-            digest(&format!("{namespace}\n{plain}"))
+            hex::encode(digest.finalize())
         ))
     }
 
-    /// Whether this run has to skip the cache: the query or the settings say so, the task is in
-    /// a database transaction (its reads may hold rows a rollback undoes), the connection has
-    /// no stable identity, or tagged entries would live in a failover store.
-    async fn bypass(&self, config: &Config, store: &Store) -> bool {
-        self.avoid
-            || !config.enabled
-            || matches!(self.connection(), Connection::OnDemand)
-            || (store.failover && (!self.tags.is_empty() || !self.base_tags.is_empty()))
-            || in_transaction().await
-    }
-
     /// Run `run` through the cache under the key of `method` and `extra`, unless the run
-    /// [bypasses](Self::bypass) the cache. PHP's `getFromQueryCache()`.
+    /// bypasses the cache. PHP's `getFromQueryCache()`.
     async fn remember<T, F, Fut>(&self, method: &str, extra: &str, run: F) -> laravel::Result<T>
     where
         T: Serialize + DeserializeOwned,
         F: FnOnce() -> Fut,
         Fut: Future<Output = laravel::Result<T>>,
     {
+        if self.avoid {
+            return run().await;
+        }
         let config = config();
-        if self.avoid || !config.enabled {
+        if !config.enabled {
             return run().await;
         }
         let store = repository(self.store.as_deref(), &config)?;
-        if self.bypass(&config, &store).await {
+        // On-demand connections lack a stable identity, failover stores cannot
+        // guarantee tag versions, and a transaction may expose uncommitted rows.
+        let connection = self.connection();
+        if matches!(connection, Connection::OnDemand)
+            || (store.failover && (!self.tags.is_empty() || !self.base_tags.is_empty()))
+            || in_transaction().await
+        {
             return run().await;
         }
-        let key = self.key_with(&store, &config, method, extra).await?;
+        let key = self
+            .key_with(&store, &config, method, extra, connection)
+            .await?;
         let ttl = self.ttl.unwrap_or(Ttl::Forever).duration(config.forever);
         store.repository.remember(&key, ttl, run).await
     }
@@ -629,8 +648,4 @@ fn quoted(text: &str) -> Option<String> {
 fn debug_literal(name: &str) -> String {
     let literal = format!("{name:?}");
     literal[1..literal.len() - 1].to_owned()
-}
-
-fn digest(value: &str) -> String {
-    hex::encode(Sha256::digest(value.as_bytes()))
 }
