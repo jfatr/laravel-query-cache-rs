@@ -6,6 +6,8 @@
 //! version, so every key that included the old one stops matching. The orphaned entries expire
 //! with their TTL.
 
+use std::collections::HashSet;
+
 use laravel::cache::Repository;
 use laravel::config::cache::StoreConfig;
 
@@ -55,7 +57,7 @@ pub(crate) async fn versions(
     store: &Repository,
     config: &Config,
     scope: &str,
-    tags: &[String],
+    tags: &[&str],
 ) -> laravel::Result<Vec<String>> {
     if tags.is_empty() {
         return Ok(Vec::new());
@@ -102,16 +104,25 @@ pub async fn flush_tags<T: AsRef<str>>(tags: &[T]) -> laravel::Result<()> {
 ///
 /// Fails when the store can't be resolved or written.
 pub async fn flush_tags_in<T: AsRef<str>>(store: Option<&str>, tags: &[T]) -> laravel::Result<()> {
+    if tags.is_empty() {
+        return Ok(());
+    }
     let config = config();
     let Store {
         repository,
         failover,
     } = repository(store, &config)?;
     let scope = config.scope_segment();
+    // Rotate each version once, preserving first occurrence and failure order.
+    let mut seen = HashSet::new();
     for tag in tags {
+        let tag = tag.as_ref();
+        if tags.len() > 1 && !seen.insert(tag) {
+            continue;
+        }
         let written = repository
             .put(
-                &tag_key(&config, &scope, tag.as_ref()),
+                &tag_key(&config, &scope, tag),
                 new_version(),
                 config.forever,
             )

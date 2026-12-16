@@ -407,3 +407,50 @@ async fn a_failover_store_never_caches_tagged_queries() -> laravel::Result<()> {
     laravel_query_cache::flush_tags_in(Some("failover"), &["anything"]).await?;
     Ok(())
 }
+
+#[laravel::test(app = app)]
+async fn duplicate_tags_and_base_tags_share_a_cache_key() -> laravel::Result<()> {
+    let query = || db::table("posts").cached();
+    let repeated = query()
+        .cache_tags(["z", "a", "z"])
+        .cache_base_tags(["a", "b"]);
+    let unique = query().cache_tags(["b", "z", "a"]);
+    assert_eq!(repeated.all_tags(), ["a", "b", "z"]);
+    assert_eq!(
+        repeated.cache_key("count").await?,
+        unique.cache_key("count").await?
+    );
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn empty_flush_does_not_resolve_an_unused_store() -> laravel::Result<()> {
+    laravel_query_cache::flush_tags_in::<&str>(Some("not-configured"), &[]).await
+}
+
+#[laravel::test(app = app)]
+async fn streaming_keys_match_the_existing_tagged_key_format() -> laravel::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    for (tag, version) in [("alpha", "v1"), ("beta", "v2")] {
+        laravel::cache::put(
+            &format!("leqc-tags:{tag}"),
+            version,
+            Duration::from_secs(60),
+        )
+        .await?;
+    }
+    let query = db::table("posts")
+        .cache_for(60)
+        .cache_tags(["beta", "alpha", "beta"]);
+    let plain = query.plain_cache_key("count")?;
+    let namespace = "\nleqc\nv1|v2";
+    let digest = hex::encode(Sha256::digest(format!("{namespace}\n{plain}")));
+    assert_eq!(query.cache_key("count").await?, format!("leqc:{digest}"));
+    let short = hex::encode(Sha256::digest(namespace));
+    assert_eq!(
+        query.with_plain_key().cache_key("count").await?,
+        format!("leqc:{}:{plain}", &short[..16])
+    );
+    Ok(())
+}

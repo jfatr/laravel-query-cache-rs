@@ -1648,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-query-cache-rs"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures-util",
  "hex",
