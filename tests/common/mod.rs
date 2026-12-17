@@ -131,6 +131,20 @@ async fn seed() -> laravel::Result<()> {
     Ok(())
 }
 
+/// The error a test's transaction closure returns to roll back.
+pub const ROLL_BACK: &str = "roll back";
+
+/// Check that a transaction rolled back because its closure returned [`ROLL_BACK`], and not
+/// because something it ran failed first.
+#[track_caller]
+pub fn assert_rolled_back(result: laravel::Result<()>) {
+    match result {
+        Err(error) if error.to_string() == ROLL_BACK => {}
+        Err(error) => panic!("the transaction failed before rolling back: {error}"),
+        Ok(()) => panic!("the transaction committed"),
+    }
+}
+
 /// Change a row behind the cache's back: a query write dispatches no model events.
 pub async fn rename_silently(
     table: &str,

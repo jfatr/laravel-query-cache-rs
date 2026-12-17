@@ -340,10 +340,10 @@ async fn a_rolled_back_read_never_reaches_the_cache() -> laravel::Result<()> {
             )
             .await?;
         assert_eq!(titled().count().await?, 1);
-        Err(laravel::Error::msg("roll back"))
+        Err(laravel::Error::msg(ROLL_BACK))
     })
     .await;
-    assert!(rolled_back.is_err());
+    assert_rolled_back(rolled_back);
     assert_eq!(titled().count().await?, 0);
     Ok(())
 }
@@ -477,10 +477,10 @@ async fn a_rolled_back_model_write_flushes_nothing() -> laravel::Result<()> {
             views: 0
         })
         .await?;
-        Err(laravel::Error::msg("roll back"))
+        Err(laravel::Error::msg(ROLL_BACK))
     })
     .await;
-    assert!(rolled_back.is_err());
+    assert_rolled_back(rolled_back);
     assert_eq!(
         count().count().await?,
         3,
@@ -604,5 +604,19 @@ async fn a_read_from_the_write_connection_skips_the_cache() -> laravel::Result<(
     assert!(!spelled().exists().await?);
     rename_silently("posts", 2, "title", ", use_write_connection: true }").await?;
     assert!(!spelled().exists().await?, "still cached");
+    // Nor does a binding that spells a lock.
+    let locked_title = ", lock: Some(Lock { strength: Update, wait: Wait }) }";
+    let spelled_lock = || Post::query().filter(Post::title.eq(locked_title)).cached();
+    assert!(!spelled_lock().exists().await?);
+    rename_silently("posts", 2, "title", locked_title).await?;
+    assert!(!spelled_lock().exists().await?, "still cached");
+    // A locking read skips the cache before resolving its store.
+    let locked = Post::query()
+        .lock_for_update()
+        .cached()
+        .cache_store("not-configured")
+        .count()
+        .await?;
+    assert_eq!(locked, 2);
     Ok(())
 }

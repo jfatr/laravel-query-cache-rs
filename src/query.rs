@@ -265,7 +265,7 @@ impl<M> CachedQuery<M> {
     ) -> laravel::Result<String> {
         let sql = self.query.to_sql()?;
         let connection = match connection {
-            Connection::Named(name) => name,
+            Connection::Named(name) | Connection::Handle(name) => name,
             Connection::OnDemand => "on-demand".to_owned(),
         };
         Ok(format!(
@@ -298,19 +298,33 @@ impl<M> CachedQuery<M> {
             // `DatabaseManager::connect` names every handle `on-demand`: two of them may point
             // at different databases, even with the same URL (`sqlite::memory:`).
             Some(name) if name == "on-demand" => Connection::OnDemand,
-            Some(name) => Connection::Named(name),
-            None => Connection::Named(on),
+            Some(name) => Connection::Handle(name),
+            None => Connection::Handle(on),
         }
     }
 
-    /// Whether the query asked for the write connection with `Builder::use_write_connection`, as
-    /// PHP's `useWritePdo()`, which skips the cache there too.
+    /// Whether the query reads from the write connection: it asked for it with
+    /// `Builder::use_write_connection` (PHP's `useWritePdo()`, which skips the cache there too), or
+    /// it locks the rows it reads (`lock_for_update`, `shared_lock`, ...), which laravel-rust also
+    /// sends to the writer.
     ///
-    /// laravel-rust keeps that flag private, and its `Debug` prints it as the builder's last field,
-    /// after the query's clauses (whose strings it escapes), so the end of the `Debug` form is the
-    /// flag's own.
-    fn reads_the_writer(&self) -> bool {
-        format!("{:?}", self.query).ends_with(", use_write_connection: true }")
+    /// laravel-rust keeps both private. Its `Debug` ends with them: the select's last field is
+    /// its lock and the builder's last field is the flag, after every clause (whose strings
+    /// `Debug` escapes), so the form ends `.., lock: None }, use_write_connection: false }` for a
+    /// plain read. Only that tail is kept while formatting. A tail of another shape, from a
+    /// framework that changed its `Debug`, counts as a writer read, which skips the cache rather
+    /// than caching a read it can't classify.
+    fn routes_to_writer(&self) -> bool {
+        use std::fmt::Write as _;
+
+        let mut tail = Tail::default();
+        if write!(tail, "{:?}", self.query).is_err() {
+            return true;
+        }
+        let Some(select) = tail.0.strip_suffix(", use_write_connection: false }") else {
+            return true;
+        };
+        !select.ends_with(", lock: None }")
     }
 
     /// The full key the query is stored under for `method` (see
@@ -382,16 +396,19 @@ impl<M> CachedQuery<M> {
         if !config.enabled {
             return run().await;
         }
-        let store = repository(self.store.as_deref(), &config)?;
-        // On-demand connections lack a stable identity, failover stores cannot
-        // guarantee tag versions, a transaction may expose uncommitted rows, and a read from the
-        // write connection asks for rows a replica (or the cache) may not have yet.
+        // On-demand connections lack a stable identity, a transaction may expose uncommitted
+        // rows, and a read from the write connection asks for rows a replica (or the cache) may
+        // not have yet. None of these needs the store, so they skip it before it's resolved.
         let connection = self.connection();
         if matches!(connection, Connection::OnDemand)
-            || (store.failover && (!self.tags.is_empty() || !self.base_tags.is_empty()))
-            || in_transaction()
-            || self.reads_the_writer()
+            || in_transaction(matches!(connection, Connection::Handle(_)))
+            || self.routes_to_writer()
         {
+            return run().await;
+        }
+        let store = repository(self.store.as_deref(), &config)?;
+        // Failover stores cannot guarantee tag versions.
+        if store.failover && (!self.tags.is_empty() || !self.base_tags.is_empty()) {
             return run().await;
         }
         let key = self
@@ -683,10 +700,38 @@ impl<T> Stored<T> {
     }
 }
 
+/// The last bytes of what's written to it, so reading the end of a long `Debug` form doesn't keep
+/// the whole of it.
+#[derive(Default)]
+struct Tail(String);
+
+impl Tail {
+    /// How much of the end is kept: the builder's lock and writer flag take under 128 bytes.
+    const KEEP: usize = 256;
+}
+
+impl fmt::Write for Tail {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.push_str(text);
+        if self.0.len() > 2 * Self::KEEP {
+            let mut cut = self.0.len() - Self::KEEP;
+            while !self.0.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.0.drain(..cut);
+        }
+        Ok(())
+    }
+}
+
 /// Where a query runs, as far as the cache can tell.
 enum Connection {
-    /// A connection the application registered (or the default one), by name.
+    /// A connection the query names (or the default one): one the application registered.
     Named(String),
+    /// A connection handle the query was built on (`Connection::table`), by its name. It may come
+    /// from a `DatabaseManager` the application's registry doesn't list, so the transaction check
+    /// can't ask it (see [`in_transaction`]).
+    Handle(String),
     /// A handle from `DatabaseManager::connect`, which has no stable identity.
     OnDemand,
 }

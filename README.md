@@ -104,10 +104,14 @@ laravel_query_cache::flush_tags(&["report"]).await?;
   goes straight to the database when the task is inside a database transaction on any connection
   (its reads may hold rows a rollback undoes; PHP caches them anyway), when the query reads from
   the write connection (`Builder::use_write_connection()` before `.cached()`, PHP's
-  `useWritePdo()`), when the query runs on a handle from `DatabaseManager::connect` (every such
+  `useWritePdo()`, or a locking read such as `lock_for_update()`, which laravel-rust also sends
+  to the writer), when the query runs on a handle from `DatabaseManager::connect` (every such
   handle is named `on-demand`, so there's no stable identity to key on), and when a tagged query
   would be stored in a failover store. The transaction check is `db::observe_transaction`, which
-  registers nothing. A model's own `fresh` and `refresh` never go through the cache.
+  registers nothing. A task spawned inside a transaction (or a context restored from one) caches
+  again once that transaction commits, unless another transaction is still open on one of the
+  application's connections, or the query runs on a connection handle (`connection.table(..)`),
+  which the crate can't ask. A model's own `fresh` and `refresh` never go through the cache.
 - **Tags.** `laravel-rust` has no tagged cache, so tags are versioned the way Laravel's
   `TaggedCache` works on stores without native tags (and the way `spatie-laravel-responsecache`
   does it on this framework): each tag has a version under `{scope}leqc-tags:{tag}`, the versions
@@ -186,12 +190,18 @@ Gaps, mostly because `laravel-rust` has no hook to swap the query builder:
 
 ## Upgrading from 0.3
 
-Version 0.4 requires `laravel-rust` 0.4. Nothing in the cache needs flushing: the stored JSON
+Version 0.4 requires `laravel-rust` 0.4. The upgrade itself needs no flush: the stored JSON
 keeps its shape, and `laravel::str::Ulid` reads either case. A `Ulid` binding is now lowercase, so a
 query that binds one has a new key, and entries that 0.3 cached under the uppercase spelling are
-simply never read again until they expire. Rows that 0.3 stored with uppercase ULIDs stop
-matching lowercase bindings on PostgreSQL and SQLite: lowercase them as laravel-rust's upgrade
-guide says, then flush the models' tags if their cached queries returned those rows.
+simply never read again until they expire.
+
+Rows that 0.3 stored with uppercase ULIDs stop matching lowercase bindings on PostgreSQL and
+SQLite. Once you lowercase them, as laravel-rust's upgrade guide says, drop the cached results that
+still hold the uppercase values. A model's tags reach only the queries that carry them, in the
+model's store: a raw `db::table(..)` query, a query without tags or a query in another store keeps
+its entries until they expire. Flush the tags such queries carry with `flush_tags_in`, or change
+their key prefix (`Config::prefix`, or the `query_cache_prefix` or `cache_prefix` that replaces it)
+to start their cache over.
 
 ## Development
 
