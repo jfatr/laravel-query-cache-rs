@@ -1,25 +1,12 @@
 //! Whether the current task runs inside a database transaction.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-/// `true` while the current task is inside a database transaction.
+/// `true` while the current task is inside a database transaction or savepoint on any connection,
+/// including one that has already rolled back but whose closure hasn't returned.
 ///
-/// laravel-rust exports no "transaction level" query, so this asks the public
-/// `db::after_commit`: outside a transaction it runs the callback right away, inside one it holds
-/// the callback until the commit. A callback that hasn't run, or a registration that fails
-/// because the transaction already rolled back, means a transaction is open.
-///
-/// The cost: laravel-rust 0.3 exports no way to ask without registering work, so inside a
-/// transaction every cached run holds one no-op callback (and its context) in memory until the
-/// commit. Bulk reads inside long transactions should use `dont_cache()`, which skips the check.
-pub(crate) async fn in_transaction() -> bool {
-    let ran = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&ran);
-    let registered = laravel::db::after_commit(move || async move {
-        flag.store(true, Ordering::SeqCst);
-        Ok(())
-    })
-    .await;
-    registered.is_err() || !ran.load(Ordering::SeqCst)
+/// `db::observe_transaction` reads the current transaction frame without registering work, so
+/// nothing outlives the check (laravel-rust 0.3 had no such call, and the check held a no-op
+/// after-commit callback until the commit). It answers for every connection, as the check always
+/// has; `db::in_transaction` would only answer for the default one.
+pub(crate) fn in_transaction() -> bool {
+    laravel::db::observe_transaction().is_some()
 }

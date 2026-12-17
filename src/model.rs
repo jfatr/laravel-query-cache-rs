@@ -139,8 +139,9 @@ pub trait QueryCacheable: Model + Serialize + DeserializeOwned + Send + Sync + '
 /// });
 /// ```
 ///
-/// The listeners call [`QueryCacheable::invalidate_query_cache`]. Inside a transaction they run
-/// after the commit, like Laravel's `DB::afterCommit`. Writes through a query
+/// The listeners call [`QueryCacheable::invalidate_query_cache`]. Inside a transaction the
+/// framework holds them until the outermost commit, like Laravel's `DB::afterCommit`, and drops
+/// them on a rollback. Writes through a query
 /// (`Post::query().filter(..).delete()`, `insert`, `upsert`) dispatch no model events, so flush
 /// those yourself. As in PHP, only the model's own store is flushed: queries that pick another
 /// store with `cache_store(..)` need [`flush_tags_in`](crate::flush_tags_in).

@@ -454,3 +454,155 @@ async fn streaming_keys_match_the_existing_tagged_key_format() -> laravel::Resul
     );
     Ok(())
 }
+
+#[laravel::test(app = app)]
+async fn a_rolled_back_model_write_flushes_nothing() -> laravel::Result<()> {
+    let count = || Post::query().cached();
+    assert_eq!(count().count().await?, 3);
+    // A row behind the cache's back shows only once something flushes the posts.
+    db::table("posts")
+        .insert(
+            db::Values::new()
+                .set("user_id", 2)
+                .set("title", "Silent")
+                .set("views", 0),
+        )
+        .await?;
+    assert_eq!(count().count().await?, 3);
+
+    let rolled_back: laravel::Result<()> = db::transaction(async |_tx| {
+        create!(Post {
+            user_id: 1,
+            title: "Ghost",
+            views: 0
+        })
+        .await?;
+        Err(laravel::Error::msg("roll back"))
+    })
+    .await;
+    assert!(rolled_back.is_err());
+    assert_eq!(
+        count().count().await?,
+        3,
+        "the rollback discarded the flush"
+    );
+
+    db::transaction(async |_tx| {
+        create!(Post {
+            user_id: 1,
+            title: "Kept",
+            views: 0
+        })
+        .await?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(count().count().await?, 5, "the commit flushed");
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn constrained_loads_run_around_the_cache() -> laravel::Result<()> {
+    let popular = || {
+        User::cache_query_for(60)
+            .with_where(User::posts, Post::views.gt(25))
+            .query(|q| q.order_by(User::id))
+    };
+    let users = popular().get().await?;
+    assert_eq!(titles(&users[0].posts), ["PHP"]);
+    assert!(users[1].posts.is_empty(), "parents without a match stay");
+
+    // The users come from the cache, the constrained relation is loaded fresh.
+    rename_silently("users", 1, "name", "Anne").await?;
+    create!(Post {
+        user_id: 2,
+        title: "Elixir",
+        views: 50
+    })
+    .await?;
+    let users = popular().get().await?;
+    assert_eq!(users[0].name, "Ann");
+    assert_eq!(titles(&users[1].posts), ["Elixir"]);
+    let ann = popular().find(1).await?.unwrap();
+    assert_eq!(titles(&ann.posts), ["PHP"]);
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn required_relations_filter_the_cached_query_and_load_around_it() -> laravel::Result<()> {
+    create!(User { id: 3, name: "Cy" }).await?;
+
+    let authors = || {
+        User::cache_query_for(60)
+            .with_required(User::posts)
+            .query(|q| q.order_by(User::id))
+    };
+    let users = authors().get().await?;
+    assert_eq!(users.iter().map(|u| u.id).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(titles(&users[1].posts), ["Go"]);
+
+    let popular = || {
+        User::cache_query_for(60)
+            .with_required_where(User::posts, Post::views.gt(25))
+            .query(|q| q.order_by(User::id))
+    };
+    let users = popular().get().await?;
+    assert_eq!(users.iter().map(|u| u.id).collect::<Vec<_>>(), [1]);
+    assert_eq!(titles(&users[0].posts), ["PHP"]);
+
+    // The filter is cached with the query; the load is not.
+    create!(Post {
+        user_id: 3,
+        title: "Zig",
+        views: 40
+    })
+    .await?;
+    create!(Post {
+        user_id: 1,
+        title: "Odin",
+        views: 60
+    })
+    .await?;
+    let users = popular().get().await?;
+    assert_eq!(users.iter().map(|u| u.id).collect::<Vec<_>>(), [1]);
+    assert_eq!(titles(&users[0].posts), ["PHP", "Odin"]);
+    assert_eq!(
+        authors()
+            .get()
+            .await?
+            .iter()
+            .map(|u| u.id)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn a_read_from_the_write_connection_skips_the_cache() -> laravel::Result<()> {
+    let from_writer = || Post::query().use_write_connection().cached();
+    assert_eq!(from_writer().count().await?, 3);
+    assert_eq!(Post::query().cached().count().await?, 3);
+    rename_silently("posts", 1, "title", "use_write_connection: true }").await?;
+    db::table("posts").filter(col("id").eq(3)).delete().await?;
+    assert_eq!(
+        from_writer().count().await?,
+        2,
+        "the writer read reaches the database"
+    );
+    assert_eq!(
+        Post::query().cached().count().await?,
+        3,
+        "other reads stay cached"
+    );
+    // A binding that spells the flag doesn't turn it on.
+    let spelled = || {
+        Post::query()
+            .filter(Post::title.eq(", use_write_connection: true }"))
+            .cached()
+    };
+    assert!(!spelled().exists().await?);
+    rename_silently("posts", 2, "title", ", use_write_connection: true }").await?;
+    assert!(!spelled().exists().await?, "still cached");
+    Ok(())
+}

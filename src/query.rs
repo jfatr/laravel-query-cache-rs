@@ -5,8 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use laravel::db::{Builder, FromRow, IntoExpr};
-use laravel::model::{IntoEager, ModelList};
+use laravel::db::{Builder, FromRow, IntoCondition, IntoExpr};
+use laravel::model::{IntoEager, IntoHas, ModelList, Relation};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -303,6 +303,16 @@ impl<M> CachedQuery<M> {
         }
     }
 
+    /// Whether the query asked for the write connection with `Builder::use_write_connection`, as
+    /// PHP's `useWritePdo()`, which skips the cache there too.
+    ///
+    /// laravel-rust keeps that flag private, and its `Debug` prints it as the builder's last field,
+    /// after the query's clauses (whose strings it escapes), so the end of the `Debug` form is the
+    /// flag's own.
+    fn reads_the_writer(&self) -> bool {
+        format!("{:?}", self.query).ends_with(", use_write_connection: true }")
+    }
+
     /// The full key the query is stored under for `method` (see
     /// [`plain_cache_key`](Self::plain_cache_key) for which methods), including the current tag
     /// versions and key scope. PHP's `getCacheKey()`.
@@ -374,11 +384,13 @@ impl<M> CachedQuery<M> {
         }
         let store = repository(self.store.as_deref(), &config)?;
         // On-demand connections lack a stable identity, failover stores cannot
-        // guarantee tag versions, and a transaction may expose uncommitted rows.
+        // guarantee tag versions, a transaction may expose uncommitted rows, and a read from the
+        // write connection asks for rows a replica (or the cache) may not have yet.
         let connection = self.connection();
         if matches!(connection, Connection::OnDemand)
             || (store.failover && (!self.tags.is_empty() || !self.base_tags.is_empty()))
-            || in_transaction().await
+            || in_transaction()
+            || self.reads_the_writer()
         {
             return run().await;
         }
@@ -494,6 +506,59 @@ impl<M: QueryCacheable> CachedQuery<M> {
             Box::pin(async move { models.load(relations).await })
         }));
         self
+    }
+
+    /// Load only the related rows that meet `condition`, after the models come out of the cache
+    /// (or the database). The cached counterpart of [`Builder::with_where`], whose load a cached
+    /// model doesn't keep; parents without a matching row stay.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    pub fn with_where(mut self, relation: impl Relation<M>, condition: impl IntoCondition) -> Self {
+        // Build the load once here, so a wrong relation panics at the caller, as the builder's
+        // `with_where` does, rather than on the first run.
+        let _ = relation.query(|query| query);
+        let condition = condition.into_condition();
+        self.loads.push(Arc::new(move |models: &mut Vec<M>| {
+            let condition = condition.clone();
+            Box::pin(async move { models.load_where(relation, condition).await })
+        }));
+        self
+    }
+
+    /// Keep only the models with at least one related row and load the relation, which runs its
+    /// own, uncached, query. The cached counterpart of [`Builder::with_required`]: the filter is
+    /// part of the cached query (and its key), the load isn't.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    pub fn with_required<R>(self, relation: R) -> Self
+    where
+        R: IntoHas<M> + IntoEager<M> + Copy + Send + Sync + 'static,
+    {
+        self.query(|query| query.has(relation)).with(relation)
+    }
+
+    /// Keep only the models with at least one related row that meets `condition`, and load only
+    /// those rows. The cached counterpart of [`Builder::with_required_where`]: the filter is part
+    /// of the cached query (and its key), the load isn't.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    pub fn with_required_where(
+        self,
+        relation: impl Relation<M>,
+        condition: impl IntoCondition,
+    ) -> Self {
+        let condition = condition.into_condition();
+        self.query(|query| query.filter(relation.exists_where(condition.clone())))
+            .with_where(relation, condition)
     }
 
     async fn loaded(&self, mut models: Vec<M>) -> laravel::Result<Vec<M>> {
