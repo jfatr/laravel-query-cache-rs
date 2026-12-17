@@ -5,8 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use laravel::db::{Builder, FromRow, IntoExpr};
-use laravel::model::{IntoEager, ModelList};
+use laravel::db::{Builder, FromRow, IntoCondition, IntoExpr};
+use laravel::model::{IntoEager, IntoHas, ModelList, Relation};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -265,7 +265,7 @@ impl<M> CachedQuery<M> {
     ) -> laravel::Result<String> {
         let sql = self.query.to_sql()?;
         let connection = match connection {
-            Connection::Named(name) => name,
+            Connection::Named(name) | Connection::Handle(name) => name,
             Connection::OnDemand => "on-demand".to_owned(),
         };
         Ok(format!(
@@ -298,9 +298,33 @@ impl<M> CachedQuery<M> {
             // `DatabaseManager::connect` names every handle `on-demand`: two of them may point
             // at different databases, even with the same URL (`sqlite::memory:`).
             Some(name) if name == "on-demand" => Connection::OnDemand,
-            Some(name) => Connection::Named(name),
-            None => Connection::Named(on),
+            Some(name) => Connection::Handle(name),
+            None => Connection::Handle(on),
         }
+    }
+
+    /// Whether the query reads from the write connection: it asked for it with
+    /// `Builder::use_write_connection` (PHP's `useWritePdo()`, which skips the cache there too), or
+    /// it locks the rows it reads (`lock_for_update`, `shared_lock`, ...), which laravel-rust also
+    /// sends to the writer.
+    ///
+    /// laravel-rust keeps both private. Its `Debug` ends with them: the select's last field is
+    /// its lock and the builder's last field is the flag, after every clause (whose strings
+    /// `Debug` escapes), so the form ends `.., lock: None }, use_write_connection: false }` for a
+    /// plain read. Only that tail is kept while formatting. A tail of another shape, from a
+    /// framework that changed its `Debug`, counts as a writer read, which skips the cache rather
+    /// than caching a read it can't classify.
+    fn routes_to_writer(&self) -> bool {
+        use std::fmt::Write as _;
+
+        let mut tail = Tail::default();
+        if write!(tail, "{:?}", self.query).is_err() {
+            return true;
+        }
+        let Some(select) = tail.0.strip_suffix(", use_write_connection: false }") else {
+            return true;
+        };
+        !select.ends_with(", lock: None }")
     }
 
     /// The full key the query is stored under for `method` (see
@@ -372,14 +396,19 @@ impl<M> CachedQuery<M> {
         if !config.enabled {
             return run().await;
         }
-        let store = repository(self.store.as_deref(), &config)?;
-        // On-demand connections lack a stable identity, failover stores cannot
-        // guarantee tag versions, and a transaction may expose uncommitted rows.
+        // On-demand connections lack a stable identity, a transaction may expose uncommitted
+        // rows, and a read from the write connection asks for rows a replica (or the cache) may
+        // not have yet. None of these needs the store, so they skip it before it's resolved.
         let connection = self.connection();
         if matches!(connection, Connection::OnDemand)
-            || (store.failover && (!self.tags.is_empty() || !self.base_tags.is_empty()))
-            || in_transaction().await
+            || in_transaction(matches!(connection, Connection::Handle(_)))
+            || self.routes_to_writer()
         {
+            return run().await;
+        }
+        let store = repository(self.store.as_deref(), &config)?;
+        // Failover stores cannot guarantee tag versions.
+        if store.failover && (!self.tags.is_empty() || !self.base_tags.is_empty()) {
             return run().await;
         }
         let key = self
@@ -494,6 +523,59 @@ impl<M: QueryCacheable> CachedQuery<M> {
             Box::pin(async move { models.load(relations).await })
         }));
         self
+    }
+
+    /// Load only the related rows that meet `condition`, after the models come out of the cache
+    /// (or the database). The cached counterpart of [`Builder::with_where`], whose load a cached
+    /// model doesn't keep; parents without a matching row stay.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    pub fn with_where(mut self, relation: impl Relation<M>, condition: impl IntoCondition) -> Self {
+        // Build the load once here, so a wrong relation panics at the caller, as the builder's
+        // `with_where` does, rather than on the first run.
+        let _ = relation.query(|query| query);
+        let condition = condition.into_condition();
+        self.loads.push(Arc::new(move |models: &mut Vec<M>| {
+            let condition = condition.clone();
+            Box::pin(async move { models.load_where(relation, condition).await })
+        }));
+        self
+    }
+
+    /// Keep only the models with at least one related row and load the relation, which runs its
+    /// own, uncached, query. The cached counterpart of [`Builder::with_required`]: the filter is
+    /// part of the cached query (and its key), the load isn't.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    pub fn with_required<R>(self, relation: R) -> Self
+    where
+        R: IntoHas<M> + IntoEager<M> + Copy + Send + Sync + 'static,
+    {
+        self.query(|query| query.has(relation)).with(relation)
+    }
+
+    /// Keep only the models with at least one related row that meets `condition`, and load only
+    /// those rows. The cached counterpart of [`Builder::with_required_where`]: the filter is part
+    /// of the cached query (and its key), the load isn't.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    pub fn with_required_where(
+        self,
+        relation: impl Relation<M>,
+        condition: impl IntoCondition,
+    ) -> Self {
+        let condition = condition.into_condition();
+        self.query(|query| query.filter(relation.exists_where(condition.clone())))
+            .with_where(relation, condition)
     }
 
     async fn loaded(&self, mut models: Vec<M>) -> laravel::Result<Vec<M>> {
@@ -618,10 +700,38 @@ impl<T> Stored<T> {
     }
 }
 
+/// The last bytes of what's written to it, so reading the end of a long `Debug` form doesn't keep
+/// the whole of it.
+#[derive(Default)]
+struct Tail(String);
+
+impl Tail {
+    /// How much of the end is kept: the builder's lock and writer flag take under 128 bytes.
+    const KEEP: usize = 256;
+}
+
+impl fmt::Write for Tail {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.push_str(text);
+        if self.0.len() > 2 * Self::KEEP {
+            let mut cut = self.0.len() - Self::KEEP;
+            while !self.0.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.0.drain(..cut);
+        }
+        Ok(())
+    }
+}
+
 /// Where a query runs, as far as the cache can tell.
 enum Connection {
-    /// A connection the application registered (or the default one), by name.
+    /// A connection the query names (or the default one): one the application registered.
     Named(String),
+    /// A connection handle the query was built on (`Connection::table`), by its name. It may come
+    /// from a `DatabaseManager` the application's registry doesn't list, so the transaction check
+    /// can't ask it (see [`in_transaction`]).
+    Handle(String),
     /// A handle from `DatabaseManager::connect`, which has no stable identity.
     OnDemand,
 }

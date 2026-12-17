@@ -1,14 +1,18 @@
 # laravel-query-cache
 
-Query-level result caching for [Laravel for Rust](https://docs.rs/laravel-rust) (`laravel-rust` 0.3),
+Query-level result caching for [Laravel for Rust](https://docs.rs/laravel-rust) (`laravel-rust` 0.4),
 ported from [`rennokki/laravel-eloquent-query-cache`](https://github.com/renoki-co/laravel-eloquent-query-cache)
 3.6.1.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.3" }
-laravel-query-cache = { package = "laravel-query-cache-rs", version = "0.3" }
+laravel = { package = "laravel-rust", version = "0.4" }
+laravel-query-cache = { package = "laravel-query-cache-rs", version = "0.4" }
 ```
+
+Applications still on `laravel-rust` 0.3 use `laravel-query-cache-rs = "0.3"` (0.3.1): each
+release of this crate requires one minor version of `laravel-rust`, because an application with two
+copies of it can't pass one's models and queries to the other.
 
 The crate enables `laravel/database-sqlite` by default, because `laravel-rust` refuses the
 `database` feature without a driver. Applications on PostgreSQL or MySQL use
@@ -97,14 +101,18 @@ laravel_query_cache::flush_tags(&["report"]).await?;
   cache stores the connection name next to the models and gives it back to each model it
   returns, as the framework's row reader does.
 - **When the cache is skipped.** Besides `dont_cache()` and `Config::enabled = false`, a run
-  goes straight to the database when the task is inside a database transaction (its reads may
-  hold rows a rollback undoes; PHP caches them anyway), when the query runs on a handle from
-  `DatabaseManager::connect` (every such handle is named `on-demand`, so there's no stable
-  identity to key on), and when a tagged query would be stored in a failover store. Checking for
-  a transaction registers a no-op `db::after_commit` callback (laravel-rust 0.3 has no other way
-  to ask), so inside a transaction each cached run holds one in memory until the commit: use
-  `dont_cache()` for bulk reads inside long transactions, which skips the check.
-- **Tags.** `laravel-rust` 0.3 has no tagged cache, so tags are versioned the way Laravel's
+  goes straight to the database when the task is inside a database transaction on any connection
+  (its reads may hold rows a rollback undoes; PHP caches them anyway), when the query reads from
+  the write connection (`Builder::use_write_connection()` before `.cached()`, PHP's
+  `useWritePdo()`, or a locking read such as `lock_for_update()`, which laravel-rust also sends
+  to the writer), when the query runs on a handle from `DatabaseManager::connect` (every such
+  handle is named `on-demand`, so there's no stable identity to key on), and when a tagged query
+  would be stored in a failover store. The transaction check is `db::observe_transaction`, which
+  registers nothing. A task spawned inside a transaction (or a context restored from one) caches
+  again once that transaction commits, unless another transaction is still open on one of the
+  application's connections, or the query runs on a connection handle (`connection.table(..)`),
+  which the crate can't ask. A model's own `fresh` and `refresh` never go through the cache.
+- **Tags.** `laravel-rust` has no tagged cache, so tags are versioned the way Laravel's
   `TaggedCache` works on stores without native tags (and the way `spatie-laravel-responsecache`
   does it on this framework): each tag has a version under `{scope}leqc-tags:{tag}`, the versions
   of a query's tags go into its key, and flushing a tag writes a new version. Old entries are
@@ -115,8 +123,9 @@ laravel_query_cache::flush_tags(&["report"]).await?;
   Failover stores are found in the cache configuration; an application that replaces stores
   with `CacheManager::add_store` lists its failover stores in `Config::failover_stores`.
 - **Flush on write.** `flush_on_write::<M>` registers listeners for `Created<M>`, `Updated<M>` and
-  `Deleted<M>`. Inside a transaction the framework runs them after the commit (PHP apps usually do this
-  by hand with `DB::afterCommit`). As in PHP, they flush only the model's own store
+  `Deleted<M>`. Inside a transaction the framework holds them until the outermost commit and drops
+  them on a rollback (PHP apps usually do this by hand with `DB::afterCommit`), so a rolled-back
+  write flushes nothing. As in PHP, they flush only the model's own store
   (`query_cache_store()`, or the default one).
 - **Prefix and tenancy.** `Config::scope` is a hook that returns a segment for the current context
   (a tenant id, say). It goes in front of entry keys **and** tag keys, with `%` and `:` escaped
@@ -146,7 +155,7 @@ flushing by model, by tag and per store; automatic flushing on create/update/del
 invalidation hook; raw `db::table` queries; the Laravel 13 `whenBooted` patch, which
 doesn't apply because listeners are registered explicitly at boot.
 
-Gaps, mostly because `laravel-rust` 0.3 has no hook to swap the query builder:
+Gaps, mostly because `laravel-rust` has no hook to swap the query builder:
 
 - **Opt-in at the call site.** PHP swaps the model's base builder, so with `$cacheFor` *every*
   query is cached, relations included. Here only queries that go through `.cached()`,
@@ -154,13 +163,14 @@ Gaps, mostly because `laravel-rust` 0.3 has no hook to swap the query builder:
   still reaches the database.
 - **Relations aren't cached.** Eager loads (`->with(['x' => fn ($q) => $q->cacheFor(..)])`) and
   relation queries run uncached. `CachedQuery::with(rel)` loads relations *after* the cached
-  query instead of storing them. A cached model doesn't keep relations that `Builder::with` loaded
-  before `.cached()`, so use `CachedQuery::with`.
+  query instead of storing them, and so do `CachedQuery::with_where`, `with_required` and
+  `with_required_where`, whose filters on the parents are part of the cached query and its key. A
+  cached model doesn't keep relations that `Builder::with` (or `with_where`, `with_required`)
+  loaded before `.cached()`, so use the `CachedQuery` methods.
 - **Run methods.** Models: `get`, `first`, `find`, `count`, `exists`. Raw queries: `get`, `first`,
   `value`, `pluck`, `count`, `exists`. No `paginate`, `chunk`, `cursor`, `sum`/`min`/`max`/`avg`
   through the cache yet.
-- **Not ported:** `useWritePdo()` disabling the cache (the builder hides that flag),
-  `selectSub()` adding the subquery's tags, the `belongsToMany`/`morphToMany` pivot events (the
+- **Not ported:** `selectSub()` adding the subquery's tags, the `belongsToMany`/`morphToMany` pivot events (the
   framework doesn't dispatch them), `cacheForValue()`-style
   callbacks that receive the builder (static methods cover the common uses), and `DateTime` TTLs
   (pass seconds instead).
@@ -177,6 +187,21 @@ Gaps, mostly because `laravel-rust` 0.3 has no hook to swap the query builder:
   boot time: two concurrent calls may overwrite each other.
 - **Models must derive `Deserialize`**, and fields skipped when serializing don't come
   back from the cache.
+
+## Upgrading from 0.3
+
+Version 0.4 requires `laravel-rust` 0.4. The upgrade itself needs no flush: the stored JSON
+keeps its shape, and `laravel::str::Ulid` reads either case. A `Ulid` binding is now lowercase, so a
+query that binds one has a new key, and entries that 0.3 cached under the uppercase spelling are
+simply never read again until they expire.
+
+Rows that 0.3 stored with uppercase ULIDs stop matching lowercase bindings on PostgreSQL and
+SQLite. Once you lowercase them, as laravel-rust's upgrade guide says, drop the cached results that
+still hold the uppercase values. A model's tags reach only the queries that carry them, in the
+model's store: a raw `db::table(..)` query, a query without tags or a query in another store keeps
+its entries until they expire. Flush the tags such queries carry with `flush_tags_in`, or change
+their key prefix (`Config::prefix`, or the `query_cache_prefix` or `cache_prefix` that replaces it)
+to start their cache over.
 
 ## Development
 
