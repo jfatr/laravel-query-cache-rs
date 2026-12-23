@@ -1,17 +1,17 @@
 # laravel-query-cache
 
-Query-level result caching for [Laravel for Rust](https://docs.rs/laravel-rust) (`laravel-rust` 0.4),
+Query-level result caching for [Laravel for Rust](https://docs.rs/laravel-rust) (`laravel-rust` 0.5),
 ported from [`rennokki/laravel-eloquent-query-cache`](https://github.com/renoki-co/laravel-eloquent-query-cache)
 3.6.1.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.4" }
-laravel-query-cache = { package = "laravel-query-cache-rs", version = "0.4" }
+laravel = { package = "laravel-rust", version = "0.5" }
+laravel-query-cache = { package = "laravel-query-cache-rs", version = "0.5" }
 ```
 
-Applications still on `laravel-rust` 0.3 use `laravel-query-cache-rs = "0.3"` (0.3.1): each
-release of this crate requires one minor version of `laravel-rust`, because an application with two
+Applications still on `laravel-rust` 0.4 use `laravel-query-cache-rs = "0.4"`, and those on 0.3 use
+`"0.3"` (0.3.1): each release of this crate requires one minor version of `laravel-rust`, because an application with two
 copies of it can't pass one's models and queries to the other.
 
 The crate enables `laravel/database-sqlite` by default, because `laravel-rust` refuses the
@@ -89,10 +89,11 @@ laravel_query_cache::flush_tags(&["report"]).await?;
 ### How it works
 
 - **Keys.** The plain key is `connection|query type|method|extra|SQL|bindings`
-  (`Builder::to_sql()`). The connection is its registered name (the default one included), the
-  query type is the model (`()` for raw queries), and `extra` holds the row type of raw
-  `get`/`first` and the column and type of `value`/`pluck`, so two Rust types never read each
-  other's JSON (`cache_key_for::<T>(method)` prints the key of a raw `get`/`first`). It's hashed
+  (`Builder::to_sql()`), plus the texts of a vector search by text (`similar_to(column, "wine", ..)`),
+  which `laravel-rust` embeds only when the query runs. The connection is its registered name (the
+  default one included), the query type is the model (`()` for raw queries), and `extra` holds the
+  row type of raw `get`/`first` and the column and type of `value`/`pluck`, so two Rust types never
+  read each other's JSON (`cache_key_for::<T>(method)` prints the key of a raw `get`/`first`). It's hashed
   with SHA-256, together with the prefix and the tag versions, and stored as
   `{scope}{prefix}:{hash}` (plain keys: `{scope}{prefix}:{short hash}:{plain key}`) in a
   `laravel::cache` store: the application's default store unless `Config::store`, the model or
@@ -127,6 +128,14 @@ laravel_query_cache::flush_tags(&["report"]).await?;
   them on a rollback (PHP apps usually do this by hand with `DB::afterCommit`), so a rolled-back
   write flushes nothing. As in PHP, they flush only the model's own store
   (`query_cache_store()`, or the default one).
+- **Lost connections.** `laravel-rust` runs a query once more when its connection drops. A repeated
+  read is cached once, with what its second run read, and a flush in between still invalidates it. A
+  repeated create, update or delete of a model flushes as usual, even when the second run changes no
+  row. One case flushes nothing: a create whose first run was committed and whose second run hits a
+  unique key. `create!` then fails with a unique violation, and `first_or_create` and
+  `update_or_create` find the row that their own first run inserted, so the framework dispatches no
+  `Created`. The row stays out of cached results until their TTL or the next flush. Call
+  `flush_query_cache` where that matters, such as after a unique violation.
 - **Prefix and tenancy.** `Config::scope` is a hook that returns a segment for the current context
   (a tenant id, say). It goes in front of entry keys **and** tag keys, with `%` and `:` escaped
   (in tags too) so its boundary stays unambiguous, so tenants neither read each other's results nor flush each
@@ -188,6 +197,16 @@ Gaps, mostly because `laravel-rust` has no hook to swap the query builder:
 - **Models must derive `Deserialize`**, and fields skipped when serializing don't come
   back from the cache.
 
+## Upgrading from 0.4
+
+Version 0.5 requires `laravel-rust` 0.5. No code of this crate's API changes, and no flush is needed:
+keys and the stored JSON keep their shape. If you cache vector searches by text, which are new in
+`laravel-rust` 0.5, the key holds the text, not the embedding: after changing the embedding model,
+flush the tags those queries carry.
+
+`laravel-rust` now repeats a write when its connection drops; "Lost connections" above says what that
+means for flushing.
+
 ## Upgrading from 0.3
 
 Version 0.4 requires `laravel-rust` 0.4. The upgrade itself needs no flush: the stored JSON
@@ -214,7 +233,7 @@ cargo test
 Tests use `#[laravel::test(app = app)]` with an in-memory SQLite database and the framework's
 `memory` cache store (`tests/common/mod.rs`). The same tests run on PostgreSQL or MySQL when a
 server URL is set, with the driver's feature and one thread (every test refreshes the one server
-database):
+database). `tests/lost_connections.rs` checks something only on a server:
 
 ```sh
 POSTGRES_URL=postgres://postgres:postgres@localhost/query_cache \

@@ -1,6 +1,10 @@
 #![allow(dead_code)]
 
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
 use laravel::Application;
+use laravel::cache::{MemoryStore, Store};
 use laravel::db;
 use laravel::model::{HasMany, create, model};
 use laravel_query_cache::{QueryCacheable, Ttl};
@@ -157,4 +161,49 @@ pub async fn rename_silently(
         .update(db::Values::new().set(column, value.to_owned()))
         .await?;
     Ok(())
+}
+
+/// A memory store that records the key of every `put`, to observe what the cache writes.
+pub struct RecordingStore {
+    inner: MemoryStore,
+    puts: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingStore {
+    pub fn new(puts: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            inner: MemoryStore::default(),
+            puts,
+        }
+    }
+}
+
+impl Store for RecordingStore {
+    async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
+        self.inner.get(key).await
+    }
+
+    async fn put(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<()> {
+        self.puts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(key.to_owned());
+        self.inner.put(key, value, ttl).await
+    }
+
+    async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
+        self.inner.add(key, value, ttl).await
+    }
+
+    async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
+        self.inner.increment(key, by).await
+    }
+
+    async fn forget(&self, key: &str) -> laravel::Result<bool> {
+        self.inner.forget(key).await
+    }
+
+    async fn flush(&self) -> laravel::Result<()> {
+        self.inner.flush().await
+    }
 }

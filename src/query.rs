@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use laravel::db::{Builder, FromRow, IntoCondition, IntoExpr};
+use laravel::db::{Builder, FromRow, IntoCondition, IntoExpr, Sql};
 use laravel::model::{IntoEager, IntoHas, ModelList, Relation};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -244,7 +244,8 @@ impl<M> CachedQuery<M> {
     }
 
     /// The unhashed identity of the query for `method`: the connection, the query's model type,
-    /// the method, the SQL and its bindings. PHP's `generatePlainCacheKey()`.
+    /// the method, the SQL and its bindings, and the texts a vector search embeds when it runs.
+    /// PHP's `generatePlainCacheKey()`.
     ///
     /// This is the key of `get`, `first`, `find`'s filtered query, `count` and `exists` of a
     /// model query. Raw queries also put the row type in the key of `get` and `first` (see
@@ -269,10 +270,11 @@ impl<M> CachedQuery<M> {
             Connection::OnDemand => "on-demand".to_owned(),
         };
         Ok(format!(
-            "{connection}|{}|{method}|{extra}|{}|{:?}",
+            "{connection}|{}|{method}|{extra}|{}|{:?}{}",
             std::any::type_name::<M>(),
             sql.text(),
-            sql.bindings()
+            sql.bindings(),
+            unembedded_texts(&sql)
         ))
     }
 
@@ -722,6 +724,30 @@ impl fmt::Write for Tail {
         }
         Ok(())
     }
+}
+
+/// What `sql` holds besides its text and bindings, for the key: nothing for most queries.
+///
+/// A text given to a vector search (`similar_to(column, "some text", ..)`) is embedded when the
+/// query runs. Until then its binding is an empty string, so two searches for different texts have
+/// the same SQL and the same bindings. laravel-rust keeps the texts in a private field that only
+/// `Sql`'s `Debug` form shows, as its last one: `.., pending_vectors: [] }` when there are none. A
+/// form of another shape, from a framework that changed it, goes into the key whole: a longer key
+/// is safe, and one that leaves something out isn't.
+fn unembedded_texts(sql: &Sql) -> String {
+    use std::fmt::Write as _;
+
+    let mut tail = Tail::default();
+    if write!(tail, "{sql:?}").is_ok() && tail.0.ends_with("], pending_vectors: [] }") {
+        return String::new();
+    }
+    let form = format!("{sql:?}");
+    let known = format!(
+        "Sql {{ text: {:?}, bindings: {:?}, ",
+        sql.text(),
+        sql.bindings()
+    );
+    format!("|{}", form.strip_prefix(&known).unwrap_or(&form))
 }
 
 /// Where a query runs, as far as the cache can tell.
