@@ -2,7 +2,8 @@
 //! worst moment: the server has run the statement (and committed a write), and its reply is lost.
 //!
 //! They need a server, because SQLite has no connection to lose: set `POSTGRES_URL` or `MYSQL_URL`
-//! with the driver's feature. Without one they pass without checking anything.
+//! with the driver's feature. Without one they check nothing, and
+//! say `SKIPPED`.
 #![cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 
 mod common;
@@ -10,7 +11,7 @@ mod common;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use common::{ROLL_BACK, RecordingStore};
+use common::{ROLL_BACK, RecordingStore, skip};
 use laravel::Application;
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, Driver, col};
@@ -167,7 +168,7 @@ fn through(url: &str, port: u16) -> (String, String) {
 /// `None` without a server.
 async fn proxied(unique: bool) -> laravel::Result<Option<Proxy>> {
     let Ok(url) = std::env::var("POSTGRES_URL").or_else(|_| std::env::var("MYSQL_URL")) else {
-        eprintln!("skipped: set POSTGRES_URL or MYSQL_URL");
+        skip("set POSTGRES_URL or MYSQL_URL to lose a server's connection");
         return Ok(None);
     };
     let listener = TcpListener::bind("127.0.0.1:0").await?;

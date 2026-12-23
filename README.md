@@ -136,6 +136,10 @@ laravel_query_cache::flush_tags(&["report"]).await?;
   `update_or_create` find the row that their own first run inserted, so the framework dispatches no
   `Created`. The row stays out of cached results until their TTL or the next flush. Call
   `flush_query_cache` where that matters, such as after a unique violation.
+  A second case is possible in theory, only when the entries are in the `database` cache store: a
+  flush whose own write is repeated can overwrite the tag version that another flush wrote between the
+  two runs. Results cached between both flushes would then be read again until their TTL or the next
+  flush. The `memory` and `redis` stores don't write through the database, so it doesn't apply there.
 - **Prefix and tenancy.** `Config::scope` is a hook that returns a segment for the current context
   (a tenant id, say). It goes in front of entry keys **and** tag keys, with `%` and `:` escaped
   (in tags too) so its boundary stays unambiguous, so tenants neither read each other's results nor flush each
@@ -233,7 +237,9 @@ cargo test
 Tests use `#[laravel::test(app = app)]` with an in-memory SQLite database and the framework's
 `memory` cache store (`tests/common/mod.rs`). The same tests run on PostgreSQL or MySQL when a
 server URL is set, with the driver's feature and one thread (every test refreshes the one server
-database). `tests/lost_connections.rs` checks something only on a server:
+database). PostgreSQL needs the pgvector extension, for the searches in `tests/vector_searches.rs`;
+their embeddings are the framework's fakes, so no AI provider is called. Those tests and
+`tests/lost_connections.rs` check nothing without their server, and print a `SKIPPED` line:
 
 ```sh
 POSTGRES_URL=postgres://postgres:postgres@localhost/query_cache \

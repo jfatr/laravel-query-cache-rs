@@ -135,6 +135,21 @@ async fn seed() -> laravel::Result<()> {
     Ok(())
 }
 
+/// Say that the calling test checked nothing, and `why`. It writes past the test harness, which
+/// hides what a passing test prints.
+#[track_caller]
+pub fn skip(why: &str) {
+    use std::io::Write as _;
+
+    let test = std::panic::Location::caller();
+    let _ = writeln!(
+        std::io::stderr(),
+        "SKIPPED {}:{}: {why}",
+        test.file(),
+        test.line()
+    );
+}
+
 /// The error a test's transaction closure returns to roll back.
 pub const ROLL_BACK: &str = "roll back";
 
