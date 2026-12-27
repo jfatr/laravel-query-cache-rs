@@ -1,14 +1,16 @@
 # laravel-query-cache
 
-Query-level result caching for [Laravel for Rust](https://docs.rs/laravel-rust) (`laravel-rust` 0.5),
+Query-level result caching for [Laravel for Rust](https://docs.rs/laravel-rust) (`laravel-rust` 0.7),
 ported from [`rennokki/laravel-eloquent-query-cache`](https://github.com/renoki-co/laravel-eloquent-query-cache)
 3.6.1.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.5" }
-laravel-query-cache = { package = "laravel-query-cache-rs", version = "0.5" }
+laravel = { package = "laravel-rust", version = "0.7" }
+laravel-query-cache = { package = "laravel-query-cache-rs", version = "0.6" }
 ```
+
+For Laravel Rust 0.5 applications, keep `laravel-query-cache-rs` on the 0.5.x series.
 
 Applications still on `laravel-rust` 0.4 use `laravel-query-cache-rs = "0.4"`, and those on 0.3 use
 `"0.3"` (0.3.1): each release of this crate requires one minor version of `laravel-rust`, because an application with two
